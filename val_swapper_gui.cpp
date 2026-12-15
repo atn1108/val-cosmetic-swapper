@@ -744,18 +744,180 @@ void ApplyQueuedMods() {
 
     bool shadowMode = (SendMessageW(g_hRadioShadow, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    // Nhom cac mod theo file .utoc dich
-    std::map<std::wstring, std::vector<QueuedMod>> modsByUtoc;
-    std::wstring fallbackUtoc = FindPrimaryUtoc(paksDir);
-    for (const auto& q : g_queue) {
-        std::wstring u = !q.targetUtoc.empty() ? q.targetUtoc : fallbackUtoc;
-        if (!u.empty()) modsByUtoc[u].push_back(q);
+    // Thu thap tat ca cac file .utoc co trong thu muc Paks (hoac da quet)
+    std::set<std::wstring> candidateUtocs;
+    {
+        std::lock_guard<std::mutex> lk(g_dataMutex);
+        for (const auto& a : g_scannedAssets) {
+            if (_wcsicmp(fs::path(a.utocPath).extension().c_str(), L".utoc") == 0) {
+                candidateUtocs.insert(a.utocPath);
+            }
+        }
+    }
+    if (candidateUtocs.empty()) {
+        std::wstring fb = FindPrimaryUtoc(paksDir);
+        if (!fb.empty()) candidateUtocs.insert(fb);
     }
 
     int grandTotal = 0;
-    std::wstring lastUtocName, lastShadowOut;
+    int bestUtocSwaps = 0;
+    std::wstring bestUtocName, bestShadowOut;
 
-    for (const auto& [utocPath, modList] : modsByUtoc) {
+    for (const auto& utocPath : candidateUtocs) {
+        // Kiem tra truoc xem utocPath nay co cap swap nao khong
+        struct PendingSwap { uint32_t idxA; uint32_t idxB; std::string nameA; std::string nameB; };
+        std::vector<PendingSwap> pendingSwaps;
+        std::vector<std::wstring> modLogs;
+
+        {
+            std::lock_guard<std::mutex> lk(g_dataMutex);
+            for (const auto& q : g_queue) {
+                if (q.manualSrcId != 0 && q.manualDstId != 0) {
+                    std::vector<uint32_t> sIdx, dIdx;
+                    for (const auto& a : g_scannedAssets) {
+                        if (a.utocPath != utocPath) continue;
+                        if (a.chunkId == q.manualSrcId) sIdx.push_back(a.tocIndex);
+                        if (a.chunkId == q.manualDstId) dIdx.push_back(a.tocIndex);
+                    }
+                    size_t cnt = std::min(sIdx.size(), dIdx.size());
+                    for (size_t k = 0; k < cnt; ++k) {
+                        pendingSwaps.push_back({ sIdx[k], dIdx[k], "ManualSrc", "ManualDst" });
+                    }
+                    if (cnt > 0) {
+                        modLogs.push_back(L"[MOD] " + fs::path(utocPath).filename().wstring() + L" | " +
+                                          q.weaponName + L" -> " + q.skinName + L" (" + std::to_wstring(cnt) + L" chunks)");
+                    }
+                    continue;
+                }
+
+                std::string weaponPrefix = WideToUtf8(q.sourceKeyword);
+                std::string dstKw = WideToUtf8(q.targetKeyword);
+                std::vector<const ScannedAsset*> srcExact, dstList;
+
+                std::string weaponCode = ToLowerAscii(weaponPrefix);
+                weaponCode.erase(std::remove(weaponCode.begin(), weaponCode.end(), '/'), weaponCode.end());
+
+                std::string dstSkinToken;
+                {
+                    std::string tmp = dstKw;
+                    while (!tmp.empty() && tmp.back() == '/') tmp.pop_back();
+                    auto sl = tmp.find_last_of('/');
+                    dstSkinToken = ToLowerAscii((sl != std::string::npos) ? tmp.substr(sl + 1) : tmp);
+                }
+
+                auto isBaseWeaponAsset = [&](const ScannedAsset& a) -> bool {
+                    std::string pl = ToLowerAscii(a.path);
+                    std::string fl = ToLowerAscii(a.fileName);
+                    if (pl.find("/" + weaponCode + "/") == std::string::npos) return false;
+                    if (pl.find("/" + weaponCode + "/base/") != std::string::npos ||
+                        pl.find("/" + weaponCode + "/standard/") != std::string::npos ||
+                        pl.find("/" + weaponCode + "/s0/") != std::string::npos ||
+                        pl.find("/" + weaponCode + "/core/") != std::string::npos ||
+                        fl.rfind(weaponCode + "_base_", 0) == 0 ||
+                        fl.rfind(weaponCode + "_standard_", 0) == 0 ||
+                        fl.rfind(weaponCode + "_s0_", 0) == 0 ||
+                        fl.rfind("gn_" + weaponCode + "_s0_", 0) == 0 ||
+                        fl.rfind("gn_" + weaponCode + "_base_", 0) == 0 ||
+                        fl.rfind("gn_" + weaponCode + "_standard_", 0) == 0 ||
+                        fl.rfind("fp_" + weaponCode + "_s0_", 0) == 0 ||
+                        fl.rfind("tp_" + weaponCode + "_s0_", 0) == 0) {
+                        return true;
+                    }
+                    return false;
+                };
+
+                for (const auto& a : g_scannedAssets) {
+                    if (a.utocPath != utocPath) continue;
+                    if (ContainsInsensitive(a.path, dstKw)) {
+                        dstList.push_back(&a);
+                    } else if (isBaseWeaponAsset(a)) {
+                        srcExact.push_back(&a);
+                    }
+                }
+
+                if (srcExact.empty() || dstList.empty()) continue;
+
+                auto normalizeName = [&](const std::string& fn, const std::string& tokenToStrip) -> std::string {
+                    std::string s = ToLowerAscii(fn);
+                    auto eraseAll = [&](const std::string& tok) {
+                        if (tok.size() < 2) return;
+                        size_t p = 0;
+                        while ((p = s.find(tok, p)) != std::string::npos) s.erase(p, tok.size());
+                    };
+                    eraseAll(tokenToStrip);
+                    eraseAll("standard");
+                    eraseAll("default");
+                    eraseAll("base");
+                    eraseAll("s0");
+                    std::string out;
+                    for (char c : s) {
+                        if (c == '_' && !out.empty() && out.back() == '_') continue;
+                        out.push_back(c);
+                    }
+                    return out;
+                };
+
+                auto classifyRole = [](const std::string& fn) -> std::string {
+                    std::string s = ToLowerAscii(fn);
+                    bool is1p = (s.find("1p") != std::string::npos || s.find("fp_") != std::string::npos || s.find("_fp") != std::string::npos);
+                    bool is3p = (s.find("3p") != std::string::npos || s.find("tp_") != std::string::npos || s.find("_tp") != std::string::npos);
+                    std::string view = is1p ? "1p_" : (is3p ? "3p_" : "");
+                    if (s.find("primaryasset") != std::string::npos && s.find("chroma") == std::string::npos && s.find("lv") == std::string::npos) return "primary_asset";
+                    if (s.find("mag") != std::string::npos && (s.find("sk") != std::string::npos || s.find("mesh") != std::string::npos || s.find("sm_") != std::string::npos)) return view + "mag_mesh";
+                    if (s.find("skel") != std::string::npos || s.find("sk_") != std::string::npos || s.find("mesh") != std::string::npos) return view + "skel_mesh";
+                    if (s.find("mi_") != std::string::npos || s.find("_mi") != std::string::npos || s.find("mat") != std::string::npos) return view + "mat";
+                    if (s.find("_df") != std::string::npos || s.find("_d.") != std::string::npos || s.find("diffuse") != std::string::npos || s.find("albedo") != std::string::npos) return view + "tex_d";
+                    if (s.find("_nm") != std::string::npos || s.find("_n.") != std::string::npos || s.find("normal") != std::string::npos) return view + "tex_n";
+                    if (s.find("_mra") != std::string::npos || s.find("_m.") != std::string::npos || s.find("orm") != std::string::npos) return view + "tex_m";
+                    return "";
+                };
+
+                std::map<std::string, const ScannedAsset*> dstByNorm;
+                for (const auto* da : dstList) {
+                    std::string norm = normalizeName(da->fileName, dstSkinToken);
+                    if (!norm.empty() && !dstByNorm.count(norm)) dstByNorm[norm] = da;
+                }
+
+                int pairs = 0;
+                std::set<uint32_t> usedDst;
+                for (const auto* sa : srcExact) {
+                    const ScannedAsset* matched = nullptr;
+                    std::string sNorm = normalizeName(sa->fileName, "");
+                    auto it = dstByNorm.find(sNorm);
+                    if (it != dstByNorm.end() && !usedDst.count(it->second->tocIndex) && it->second->chunkType == sa->chunkType) {
+                        matched = it->second;
+                    } else {
+                        std::string sRole = classifyRole(sa->fileName);
+                        if (!sRole.empty()) {
+                            for (const auto* da : dstList) {
+                                if (usedDst.count(da->tocIndex) || sa->chunkType != da->chunkType) continue;
+                                if (classifyRole(da->fileName) == sRole) {
+                                    matched = da;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (matched) {
+                        pendingSwaps.push_back({ sa->tocIndex, matched->tocIndex, sa->fileName, matched->fileName });
+                        usedDst.insert(matched->tocIndex);
+                        ++pairs;
+                    }
+                }
+
+                if (pairs > 0) {
+                    modLogs.push_back(L"[MOD] " + fs::path(utocPath).filename().wstring() + L" | " +
+                                      q.weaponName + L" -> " + q.skinName +
+                                      L" (src=" + std::to_wstring(srcExact.size()) +
+                                      L", dst=" + std::to_wstring(dstList.size()) +
+                                      L", paired=" + std::to_wstring(pairs) + L" chunks)");
+                }
+            }
+        }
+
+        if (pendingSwaps.empty()) continue;
+
         std::wstring workUtoc = utocPath;
         if (shadowMode) {
             fs::path shadowDir = fs::current_path() / L"shadow_paks";
@@ -763,8 +925,6 @@ void ApplyQueuedMods() {
             workUtoc = (shadowDir / (fs::path(utocPath).filename().wstring() + L".swapped")).wstring();
             fs::copy_file(utocPath, workUtoc, fs::copy_options::overwrite_existing);
             AppendLogUI(L"[SHADOW] Tao ban shadow: " + workUtoc);
-            lastUtocName = fs::path(utocPath).filename().wstring();
-            lastShadowOut = workUtoc;
         } else {
             std::wstring bakPath = utocPath + L".bak";
             if (!fs::exists(bakPath)) {
@@ -791,217 +951,57 @@ void ApplyQueuedMods() {
             continue;
         }
 
-        auto swapEntries = [&](uint32_t idxA, uint32_t idxB) {
-            if (idxA >= hdr.entryCount || idxB >= hdr.entryCount) return;
-            size_t olA = hdr.offsetLengthsOffset + static_cast<size_t>(idxA) * 10;
-            size_t olB = hdr.offsetLengthsOffset + static_cast<size_t>(idxB) * 10;
+        int shown = 0;
+        for (const auto& sw : pendingSwaps) {
+            if (sw.idxA >= hdr.entryCount || sw.idxB >= hdr.entryCount) continue;
+            size_t olA = hdr.offsetLengthsOffset + static_cast<size_t>(sw.idxA) * 10;
+            size_t olB = hdr.offsetLengthsOffset + static_cast<size_t>(sw.idxB) * 10;
             for (size_t i = 0; i < 10; ++i) std::swap(buf[olA + i], buf[olB + i]);
 
-            size_t mA = hdr.chunkMetasOffset + static_cast<size_t>(idxA) * 33;
-            size_t mB = hdr.chunkMetasOffset + static_cast<size_t>(idxB) * 33;
+            size_t mA = hdr.chunkMetasOffset + static_cast<size_t>(sw.idxA) * 33;
+            size_t mB = hdr.chunkMetasOffset + static_cast<size_t>(sw.idxB) * 33;
             if (mA + 33 <= buf.size() && mB + 33 <= buf.size()) {
                 for (size_t i = 0; i < 33; ++i) std::swap(buf[mA + i], buf[mB + i]);
             }
-        };
-
-        std::lock_guard<std::mutex> lk(g_dataMutex);
-        for (const auto& q : modList) {
-            if (q.manualSrcId != 0 && q.manualDstId != 0) {
-                std::vector<uint32_t> sIdx, dIdx;
-                for (uint32_t i = 0; i < hdr.entryCount; ++i) {
-                    uint64_t cid = 0;
-                    std::memcpy(&cid, buf.data() + hdr.chunkIdsOffset + static_cast<size_t>(i) * 12, 8);
-                    if (cid == q.manualSrcId) sIdx.push_back(i);
-                    if (cid == q.manualDstId) dIdx.push_back(i);
-                }
-                size_t cnt = std::min(sIdx.size(), dIdx.size());
-                for (size_t k = 0; k < cnt; ++k) {
-                    swapEntries(sIdx[k], dIdx[k]);
-                    ++grandTotal;
-                }
-                AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (" + std::to_wstring(cnt) + L" chunks)");
-            } else {
-                std::string weaponPrefix = WideToUtf8(q.sourceKeyword); // vd: /AK/
-                std::string dstKw = WideToUtf8(q.targetKeyword);        // vd: /AK/Themes/AbstractHeroes/
-                std::vector<const ScannedAsset*> srcExact, srcOtherUtoc, dstList;
-
-                // Tach ma vu khi (vd: "ak", "carbine", "melee")
-                std::string weaponCode = ToLowerAscii(weaponPrefix);
-                weaponCode.erase(std::remove(weaponCode.begin(), weaponCode.end(), '/'), weaponCode.end());
-
-                // Tach ten thu muc skin dich de strip khoi ten file (vd: AbstractHeroes)
-                std::string dstSkinToken;
-                {
-                    std::string tmp = dstKw;
-                    while (!tmp.empty() && tmp.back() == '/') tmp.pop_back();
-                    auto sl = tmp.find_last_of('/');
-                    dstSkinToken = ToLowerAscii((sl != std::string::npos) ? tmp.substr(sl + 1) : tmp);
-                }
-
-                auto isBaseWeaponAsset = [&](const ScannedAsset& a) -> bool {
-                    std::string pl = ToLowerAscii(a.path);
-                    std::string fl = ToLowerAscii(a.fileName);
-                    if (pl.find("/" + weaponCode + "/") == std::string::npos) return false;
-                    // Khop truc tiep thu muc /Base/, /Standard/, /S0/, /Core/ hoac ten file bat dau bang <code_>Standard / Base / S0
-                    if (pl.find("/" + weaponCode + "/base/") != std::string::npos ||
-                        pl.find("/" + weaponCode + "/standard/") != std::string::npos ||
-                        pl.find("/" + weaponCode + "/s0/") != std::string::npos ||
-                        pl.find("/" + weaponCode + "/core/") != std::string::npos ||
-                        fl.rfind(weaponCode + "_base_", 0) == 0 ||
-                        fl.rfind(weaponCode + "_standard_", 0) == 0 ||
-                        fl.rfind(weaponCode + "_s0_", 0) == 0 ||
-                        fl.rfind("gn_" + weaponCode + "_s0_", 0) == 0 ||
-                        fl.rfind("gn_" + weaponCode + "_base_", 0) == 0 ||
-                        fl.rfind("gn_" + weaponCode + "_standard_", 0) == 0 ||
-                        fl.rfind("fp_" + weaponCode + "_s0_", 0) == 0 ||
-                        fl.rfind("tp_" + weaponCode + "_s0_", 0) == 0) {
-                        return true;
-                    }
-                    return false;
-                };
-
-                for (const auto& a : g_scannedAssets) {
-                    if (a.utocPath == utocPath && ContainsInsensitive(a.path, dstKw)) {
-                        dstList.push_back(&a);
-                    } else if (isBaseWeaponAsset(a)) {
-                        if (a.utocPath == utocPath) {
-                            srcExact.push_back(&a);
-                        } else {
-                            srcOtherUtoc.push_back(&a);
-                        }
-                    }
-                }
-
-                if (srcExact.empty() && !srcOtherUtoc.empty()) {
-                    AppendLogUI(L"[WARN] Skin goc cua " + q.weaponName + L" nam o file .utoc khac (" +
-                                fs::path(srcOtherUtoc[0]->utocPath).filename().wstring() +
-                                L"), trong khi skin dich nam o " + fs::path(utocPath).filename().wstring());
-                    for (size_t i = 0; i < std::min<size_t>(3, srcOtherUtoc.size()); ++i) {
-                        AppendLogUI(L"  [BASE-OTHER] " + fs::path(srcOtherUtoc[i]->utocPath).filename().wstring() +
-                                    L" :: " + Utf8ToWide(srcOtherUtoc[i]->path));
-                    }
-                }
-                const auto& srcList = srcExact;
-
-                auto normalizeName = [&](const std::string& fn, const std::string& tokenToStrip) -> std::string {
-                    std::string s = ToLowerAscii(fn);
-                    auto eraseAll = [&](const std::string& tok) {
-                        if (tok.size() < 2) return;
-                        size_t p = 0;
-                        while ((p = s.find(tok, p)) != std::string::npos) {
-                            s.erase(p, tok.size());
-                        }
-                    };
-                    eraseAll(tokenToStrip);
-                    eraseAll("standard");
-                    eraseAll("default");
-                    eraseAll("base");
-                    eraseAll("s0");
-                    // Gop nhieu dau '_' lien tiep thanh 1
-                    std::string out;
-                    for (char c : s) {
-                        if (c == '_' && !out.empty() && out.back() == '_') continue;
-                        out.push_back(c);
-                    }
-                    return out;
-                };
-
-                auto classifyRole = [](const std::string& fn) -> std::string {
-                    std::string s = ToLowerAscii(fn);
-                    bool is1p = (s.find("1p") != std::string::npos || s.find("fp_") != std::string::npos || s.find("_fp") != std::string::npos);
-                    bool is3p = (s.find("3p") != std::string::npos || s.find("tp_") != std::string::npos || s.find("_tp") != std::string::npos);
-                    std::string view = is1p ? "1p_" : (is3p ? "3p_" : "");
-                    if (s.find("primaryasset") != std::string::npos && s.find("chroma") == std::string::npos && s.find("lv") == std::string::npos) return "primary_asset";
-                    if (s.find("mag") != std::string::npos && (s.find("sk") != std::string::npos || s.find("mesh") != std::string::npos || s.find("sm_") != std::string::npos)) return view + "mag_mesh";
-                    if (s.find("skel") != std::string::npos || s.find("sk_") != std::string::npos || s.find("mesh") != std::string::npos) return view + "skel_mesh";
-                    if (s.find("mi_") != std::string::npos || s.find("_mi") != std::string::npos || s.find("mat") != std::string::npos) return view + "mat";
-                    if (s.find("_df") != std::string::npos || s.find("_d.") != std::string::npos || s.find("diffuse") != std::string::npos || s.find("albedo") != std::string::npos) return view + "tex_d";
-                    if (s.find("_nm") != std::string::npos || s.find("_n.") != std::string::npos || s.find("normal") != std::string::npos) return view + "tex_n";
-                    if (s.find("_mra") != std::string::npos || s.find("_m.") != std::string::npos || s.find("orm") != std::string::npos) return view + "tex_m";
-                    return "";
-                };
-
-                // Map ten chuan hoa cua dstList de khop chinh xac truoc
-                std::map<std::string, const ScannedAsset*> dstByNorm;
-                for (const auto* da : dstList) {
-                    std::string norm = normalizeName(da->fileName, dstSkinToken);
-                    if (!norm.empty() && !dstByNorm.count(norm)) {
-                        dstByNorm[norm] = da;
-                    }
-                }
-
-                int pairs = 0;
-                std::set<uint32_t> usedDst;
-                for (const auto* sa : srcList) {
-                    const ScannedAsset* matched = nullptr;
-                    std::string sNorm = normalizeName(sa->fileName, "");
-                    auto it = dstByNorm.find(sNorm);
-                    if (it != dstByNorm.end() && !usedDst.count(it->second->tocIndex) && it->second->chunkType == sa->chunkType) {
-                        matched = it->second;
-                    } else {
-                        std::string sRole = classifyRole(sa->fileName);
-                        if (!sRole.empty()) {
-                            for (const auto* da : dstList) {
-                                if (usedDst.count(da->tocIndex) || sa->chunkType != da->chunkType) continue;
-                                if (classifyRole(da->fileName) == sRole) {
-                                    matched = da;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    if (matched) {
-                        swapEntries(sa->tocIndex, matched->tocIndex);
-                        usedDst.insert(matched->tocIndex);
-                        if (pairs < 5) {
-                            AppendLogUI(L"  [PAIR] " + Utf8ToWide(sa->fileName) + L" <-> " + Utf8ToWide(matched->fileName));
-                        }
-                        ++pairs;
-                        ++grandTotal;
-                    }
-                }
-
-                if (pairs == 0) {
-                    for (size_t i = 0; i < std::min<size_t>(3, srcList.size()); ++i) {
-                        AppendLogUI(L"  [DBG-SRC] " + Utf8ToWide(srcList[i]->fileName));
-                    }
-                    for (size_t i = 0; i < std::min<size_t>(3, dstList.size()); ++i) {
-                        AppendLogUI(L"  [DBG-DST] " + Utf8ToWide(dstList[i]->fileName));
-                    }
-                }
-
-                AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName +
-                            L" (src=" + std::to_wstring(srcList.size()) +
-                            L", dst=" + std::to_wstring(dstList.size()) +
-                            L", paired=" + std::to_wstring(pairs) + L" chunks)");
+            if (shown < 5) {
+                AppendLogUI(L"  [PAIR] " + Utf8ToWide(sw.nameA) + L" <-> " + Utf8ToWide(sw.nameB));
+                ++shown;
             }
+            ++grandTotal;
         }
+
+        for (const auto& ml : modLogs) AppendLogUI(ml);
 
         fsUtoc.seekp(0);
         fsUtoc.write(reinterpret_cast<const char*>(buf.data()), buf.size());
         fsUtoc.flush();
         fsUtoc.close();
+
+        if (shadowMode && static_cast<int>(pendingSwaps.size()) >= bestUtocSwaps) {
+            bestUtocSwaps = static_cast<int>(pendingSwaps.size());
+            bestUtocName = fs::path(utocPath).filename().wstring();
+            bestShadowOut = workUtoc;
+        }
     }
 
-    if (shadowMode && !lastUtocName.empty()) {
+    if (shadowMode && !bestUtocName.empty()) {
         std::wstring iniPath = (fs::current_path() / L"shadow_config.ini").wstring();
-        WritePrivateProfileStringW(L"Shadow", L"TargetUtoc", lastUtocName.c_str(), iniPath.c_str());
-        WritePrivateProfileStringW(L"Shadow", L"ShadowUtocPath", lastShadowOut.c_str(), iniPath.c_str());
+        WritePrivateProfileStringW(L"Shadow", L"TargetUtoc", bestUtocName.c_str(), iniPath.c_str());
+        WritePrivateProfileStringW(L"Shadow", L"ShadowUtocPath", bestShadowOut.c_str(), iniPath.c_str());
         WritePrivateProfileStringW(L"Shadow", L"RedirectAfterOpen", L"1", iniPath.c_str());
 
         HKEY hKey = nullptr;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\ShadowUtocFilter\\Parameters",
                             0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-            std::wstring ntShadow = L"\\??\\" + lastShadowOut;
-            RegSetValueExW(hKey, L"TargetUtoc", 0, REG_SZ, reinterpret_cast<const BYTE*>(lastUtocName.c_str()),
-                           static_cast<DWORD>((lastUtocName.size() + 1) * sizeof(wchar_t)));
+            std::wstring ntShadow = L"\\??\\" + bestShadowOut;
+            RegSetValueExW(hKey, L"TargetUtoc", 0, REG_SZ, reinterpret_cast<const BYTE*>(bestUtocName.c_str()),
+                           static_cast<DWORD>((bestUtocName.size() + 1) * sizeof(wchar_t)));
             RegSetValueExW(hKey, L"ShadowUtocPath", 0, REG_SZ, reinterpret_cast<const BYTE*>(ntShadow.c_str()),
                            static_cast<DWORD>((ntShadow.size() + 1) * sizeof(wchar_t)));
             DWORD redir = 1;
             RegSetValueExW(hKey, L"RedirectAfterOpen", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&redir), sizeof(redir));
             RegCloseKey(hKey);
-            AppendLogUI(L"[REG] Da cap nhat Registry cho ShadowUtocFilter.sys.");
+            AppendLogUI(L"[REG] Da cap nhat Registry cho ShadowUtocFilter.sys (" + bestUtocName + L").");
         }
     }
 
