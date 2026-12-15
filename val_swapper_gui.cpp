@@ -238,18 +238,18 @@ std::wstring AutoDetectPaksDir() {
 
 void InitDefaultWeapons() {
     g_weapons = {
-        { L"Vandal",        L"Guns/Rifles/AK/",            L"Base", {} },
-        { L"Phantom",       L"Guns/Rifles/Carbine/",       L"Base", {} },
-        { L"Operator",      L"Guns/Sniper/Boltsniper/",    L"Base", {} },
-        { L"Sheriff",       L"Guns/Sidearm/Revolver/",     L"Base", {} },
-        { L"Ghost",         L"Guns/Sidearm/Luger/",        L"Base", {} },
-        { L"Classic",       L"Guns/Sidearm/BasePistol/",   L"Base", {} },
-        { L"Spectre",       L"Guns/SMGs/MP5/",             L"Base", {} },
-        { L"Guardian",      L"Guns/Rifles/DMR/",           L"Base", {} },
-        { L"Bulldog",       L"Guns/Rifles/Burst/",         L"Base", {} },
-        { L"Marshal",       L"Guns/Sniper/LeverSniper/",   L"Base", {} },
-        { L"Outlaw",        L"Guns/Sniper/DoubleSniper/",  L"Base", {} },
-        { L"Melee / Knife", L"Equippables/Melee/",         L"Base", {} }
+        { L"Vandal",        L"/AK/",           L"Base", {} },
+        { L"Phantom",       L"/Carbine/",      L"Base", {} },
+        { L"Operator",      L"/Boltsniper/",   L"Base", {} },
+        { L"Sheriff",       L"/Revolver/",     L"Base", {} },
+        { L"Ghost",         L"/Luger/",        L"Base", {} },
+        { L"Classic",       L"/BasePistol/",   L"Base", {} },
+        { L"Spectre",       L"/MP5/",          L"Base", {} },
+        { L"Guardian",      L"/DMR/",          L"Base", {} },
+        { L"Bulldog",       L"/Burst/",        L"Base", {} },
+        { L"Marshal",       L"/LeverSniper/",  L"Base", {} },
+        { L"Outlaw",        L"/DoubleSniper/", L"Base", {} },
+        { L"Melee / Knife", L"/Melee/",        L"Base", {} }
     };
 }
 
@@ -286,6 +286,19 @@ bool ParseUtocHeaderFromBytes(const std::vector<uint8_t>& buf, UtocHeaderInfo& o
     }
     off += static_cast<uint64_t>(out.compBlockCount) * out.compBlockSize;
     off += static_cast<uint64_t>(out.compMethodCount) * out.compMethodLen;
+
+    // Neu container co co Signed (EIoContainerFlags::Signed = 1 << 2 = 0x04)
+    // thi sau CompressionMethods la HashSize (int32) + TocSignature + BlockSignature + ChunkBlockSignatures[CompBlockCount * 20]
+    if ((out.containerFlags & 0x04) != 0 && off + 4 <= buf.size()) {
+        int32_t hashSize = 0;
+        std::memcpy(&hashSize, buf.data() + off, 4);
+        off += 4;
+        if (hashSize > 0 && hashSize <= 4096) {
+            off += static_cast<uint64_t>(hashSize) * 2;
+        }
+        off += static_cast<uint64_t>(out.compBlockCount) * 20;
+    }
+
     out.dirIndexOffset = off;
     off += out.dirIndexSize;
     out.chunkMetasOffset = off;
@@ -611,7 +624,16 @@ void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
 
                 std::string subFolder = a.path.substr(subStart, slashPos - subStart);
                 std::string subLower = ToLowerAscii(subFolder);
-                if (subFolder.empty() || subLower == defaultLower || subLower == "shared" || subLower == "common") continue;
+                if (subLower == "themes" || subLower == "skins") {
+                    size_t nextStart = slashPos + 1;
+                    auto nextSlash = a.path.find('/', nextStart);
+                    if (nextSlash != std::string::npos) {
+                        subFolder = a.path.substr(nextStart, nextSlash - nextStart);
+                        subLower = ToLowerAscii(subFolder);
+                        subStart = nextStart;
+                    }
+                }
+                if (subFolder.empty() || subLower == defaultLower || subLower == "shared" || subLower == "common" || subLower == "audio" || subLower == "vfx") continue;
 
                 auto& acc = foundSkins[subLower];
                 if (acc.count == 0) {
@@ -631,6 +653,16 @@ void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
                     opt.assetCount = acc.count;
                     w.skins.push_back(std::move(opt));
                 }
+            }
+        }
+
+        // In 3 duong dan mau co chu "equippable" hoac "gun" ra log de kiem chung
+        int samplePrinted = 0;
+        for (const auto& a : allAssets) {
+            std::string pl = ToLowerAscii(a.path);
+            if (pl.find("equippable") != std::string::npos || pl.find("/guns/") != std::string::npos) {
+                PostLog(L"[SAMPLE] " + Utf8ToWide(a.path));
+                if (++samplePrinted >= 3) break;
             }
         }
 
