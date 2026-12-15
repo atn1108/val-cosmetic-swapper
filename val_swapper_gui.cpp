@@ -14,13 +14,19 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
+
+constexpr UINT WM_SCAN_DONE       = WM_APP + 1;
+constexpr UINT WM_LOG_LINE        = WM_APP + 2;
 
 constexpr int IDC_EDIT_PAKS       = 101;
 constexpr int IDC_BTN_BROWSE      = 102;
@@ -39,21 +45,20 @@ constexpr int IDC_BTN_APPLY       = 114;
 constexpr int IDC_BTN_RESTORE     = 115;
 constexpr int IDC_EDIT_LOG        = 116;
 
-struct ChunkPair {
-    uint64_t sourceId = 0;
-    uint64_t targetId = 0;
-    int chunkType = -1; // -1 = any
-};
+// AES Key mac dinh cua Valorant UE4/UE5 IoStore
+constexpr wchar_t DEFAULT_VAL_AES_KEY[] = L"0x4BE71AF2459CF83899EC9DC2CB60E22AC4B3047E0211034BBABE9D174C069DD6";
 
 struct SkinOption {
-    std::wstring name;
-    std::wstring keyword;
-    std::vector<ChunkPair> pairs;
+    std::wstring displayName;
+    std::wstring folderKeyword;
+    std::wstring utocFile;
+    size_t assetCount = 0;
 };
 
 struct WeaponEntry {
     std::wstring name;
-    std::wstring defaultKeyword;
+    std::wstring basePathPrefix;   // vd: Guns/Rifles/AK/
+    std::wstring defaultSubfolder; // vd: Base
     std::vector<SkinOption> skins;
 };
 
@@ -62,11 +67,13 @@ struct QueuedMod {
     std::wstring skinName;
     std::wstring sourceKeyword;
     std::wstring targetKeyword;
+    std::wstring targetUtoc;
     uint64_t manualSrcId = 0;
     uint64_t manualDstId = 0;
 };
 
 struct ScannedAsset {
+    std::wstring utocPath;
     std::string path;
     std::string fileName;
     uint32_t tocIndex = 0;
@@ -106,17 +113,24 @@ HWND g_hListQueue = nullptr;
 HWND g_hEditLog = nullptr;
 HFONT g_hFont = nullptr;
 
+std::mutex g_dataMutex;
 std::vector<WeaponEntry> g_weapons;
 std::vector<QueuedMod> g_queue;
 std::vector<ScannedAsset> g_scannedAssets;
-std::wstring g_scannedUtocPath;
+bool g_isScanning = false;
 
-void AppendLog(const std::wstring& msg) {
+void AppendLogUI(const std::wstring& msg) {
     if (!g_hEditLog) return;
     int len = GetWindowTextLengthW(g_hEditLog);
     SendMessageW(g_hEditLog, EM_SETSEL, len, len);
     std::wstring line = msg + L"\r\n";
     SendMessageW(g_hEditLog, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(line.c_str()));
+}
+
+void PostLog(const std::wstring& msg) {
+    if (!g_hwndMain) return;
+    auto* copy = new std::wstring(msg);
+    PostMessageW(g_hwndMain, WM_LOG_LINE, 0, reinterpret_cast<LPARAM>(copy));
 }
 
 std::string WideToUtf8(const std::wstring& w) {
@@ -133,6 +147,11 @@ std::wstring Utf8ToWide(const std::string& s) {
     std::wstring out(sz, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), sz);
     return out;
+}
+
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
 
 std::wstring GetControlText(HWND h) {
@@ -160,7 +179,7 @@ uint64_t ParseHexOrDec64(const std::wstring& s) {
 bool ParseHexKey32(const std::wstring& hexW, std::vector<uint8_t>& keyOut) {
     std::string h = WideToUtf8(hexW);
     h.erase(std::remove_if(h.begin(), h.end(), [](unsigned char c) { return std::isspace(c); }), h.end());
-    if (h.size() >= 2 && (h[0] == '0' && (h[1] == 'x' || h[1] == 'X'))) {
+    if (h.size() >= 2 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X')) {
         h = h.substr(2);
     }
     if (h.size() != 64) return false;
@@ -169,6 +188,27 @@ bool ParseHexKey32(const std::wstring& hexW, std::vector<uint8_t>& keyOut) {
         keyOut[i] = static_cast<uint8_t>(std::stoul(h.substr(i * 2, 2), nullptr, 16));
     }
     return true;
+}
+
+std::wstring AutoDetectAesKey() {
+    // 1. Thu doc tu FModel Settings.json neu may da cai FModel
+    wchar_t appData[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
+        fs::path fmodelCfg = fs::path(appData) / L"FModel" / L"AppSettings.json";
+        if (fs::exists(fmodelCfg)) {
+            std::ifstream ifs{fmodelCfg};
+            std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            auto pos = content.find("MainKey");
+            if (pos != std::string::npos) {
+                auto q1 = content.find("0x", pos);
+                if (q1 != std::string::npos && q1 + 66 <= content.size()) {
+                    return Utf8ToWide(content.substr(q1, 66));
+                }
+            }
+        }
+    }
+    // 2. Fallback dung AES Key mac dinh cua Valorant
+    return DEFAULT_VAL_AES_KEY;
 }
 
 std::wstring AutoDetectPaksDir() {
@@ -198,49 +238,18 @@ std::wstring AutoDetectPaksDir() {
 
 void InitDefaultWeapons() {
     g_weapons = {
-        { L"Vandal", L"Guns/Rifles/AK/Base", {
-            { L"Prime Vandal", L"Guns/Rifles/AK/Prime", {} },
-            { L"Reaver Vandal", L"Guns/Rifles/AK/Reaver", {} },
-            { L"Kuronami Vandal", L"Guns/Rifles/AK/Kuronami", {} },
-            { L"Prelude to Chaos Vandal", L"Guns/Rifles/AK/Chaos", {} },
-            { L"RGX 11z Pro Vandal", L"Guns/Rifles/AK/RGX", {} },
-            { L"Araxys Vandal", L"Guns/Rifles/AK/Araxys", {} }
-        }},
-        { L"Phantom", L"Guns/Rifles/Carbine/Base", {
-            { L"Oni Phantom", L"Guns/Rifles/Carbine/Oni", {} },
-            { L"Recon Phantom", L"Guns/Rifles/Carbine/Recon", {} },
-            { L"Protocol 781-A Phantom", L"Guns/Rifles/Carbine/Protocol", {} },
-            { L"Mystbloom Phantom", L"Guns/Rifles/Carbine/Mystbloom", {} },
-            { L"Champions Phantom", L"Guns/Rifles/Carbine/Champions", {} }
-        }},
-        { L"Operator", L"Guns/Sniper/Boltsniper/Base", {
-            { L"Reaver Operator", L"Guns/Sniper/Boltsniper/Reaver", {} },
-            { L"Elderflame Operator", L"Guns/Sniper/Boltsniper/Dragon", {} },
-            { L"Araxys Operator", L"Guns/Sniper/Boltsniper/Araxys", {} },
-            { L"Ion Operator", L"Guns/Sniper/Boltsniper/Ion", {} }
-        }},
-        { L"Sheriff", L"Guns/Sidearm/Revolver/Base", {
-            { L"Singularity Sheriff", L"Guns/Sidearm/Revolver/Singularity", {} },
-            { L"Kuronami Sheriff", L"Guns/Sidearm/Revolver/Kuronami", {} },
-            { L"Ion Sheriff", L"Guns/Sidearm/Revolver/Ion", {} },
-            { L"Neo Frontier Sheriff", L"Guns/Sidearm/Revolver/NeoFrontier", {} }
-        }},
-        { L"Ghost", L"Guns/Sidearm/Luger/Base", {
-            { L"Sovereign Ghost", L"Guns/Sidearm/Luger/Sovereign", {} },
-            { L"Gaia's Vengeance Ghost", L"Guns/Sidearm/Luger/Gaia", {} },
-            { L"Xerofang Ghost", L"Guns/Sidearm/Luger/Xerofang", {} }
-        }},
-        { L"Spectre", L"Guns/SMGs/MP5/Base", {
-            { L"Protocol Spectre", L"Guns/SMGs/MP5/Protocol", {} },
-            { L"Prime Spectre", L"Guns/SMGs/MP5/Prime", {} },
-            { L"Kuronami Spectre", L"Guns/SMGs/MP5/Kuronami", {} }
-        }},
-        { L"Melee / Knife", L"Equippables/Melee/Base", {
-            { L"Kuronami no Yaiba", L"Equippables/Melee/Kuronami", {} },
-            { L"Xenohunter Knife", L"Equippables/Melee/Xenohunter", {} },
-            { L"RGX Butterfly / Blade", L"Equippables/Melee/RGX", {} },
-            { L"Champions Karambit", L"Equippables/Melee/Champions", {} }
-        }}
+        { L"Vandal",        L"Guns/Rifles/AK/",            L"Base", {} },
+        { L"Phantom",       L"Guns/Rifles/Carbine/",       L"Base", {} },
+        { L"Operator",      L"Guns/Sniper/Boltsniper/",    L"Base", {} },
+        { L"Sheriff",       L"Guns/Sidearm/Revolver/",     L"Base", {} },
+        { L"Ghost",         L"Guns/Sidearm/Luger/",        L"Base", {} },
+        { L"Classic",       L"Guns/Sidearm/BasePistol/",   L"Base", {} },
+        { L"Spectre",       L"Guns/SMGs/MP5/",             L"Base", {} },
+        { L"Guardian",      L"Guns/Rifles/DMR/",           L"Base", {} },
+        { L"Bulldog",       L"Guns/Rifles/Burst/",         L"Base", {} },
+        { L"Marshal",       L"Guns/Sniper/LeverSniper/",   L"Base", {} },
+        { L"Outlaw",        L"Guns/Sniper/DoubleSniper/",  L"Base", {} },
+        { L"Melee / Knife", L"Equippables/Melee/",         L"Base", {} }
     };
 }
 
@@ -305,38 +314,22 @@ bool DecryptAesEcb(const std::vector<uint8_t>& key, std::vector<uint8_t>& data) 
     return st == 0;
 }
 
-bool ScanUtocDirectory(const std::wstring& utocPath, const std::wstring& aesHex) {
-    std::ifstream ifs(fs::path(utocPath), std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) {
-        AppendLog(L"[ERR] Khong mo duoc file: " + utocPath);
-        return false;
-    }
+bool ScanSingleUtoc(const std::wstring& utocPath, const std::vector<uint8_t>& aesKey, std::vector<ScannedAsset>& outAssets) {
+    std::ifstream ifs{fs::path(utocPath), std::ios::binary | std::ios::ate};
+    if (!ifs.is_open()) return false;
     size_t fileSize = static_cast<size_t>(ifs.tellg());
+    if (fileSize < 144) return false;
     ifs.seekg(0);
     std::vector<uint8_t> buf(fileSize);
     ifs.read(reinterpret_cast<char*>(buf.data()), fileSize);
 
     UtocHeaderInfo hdr{};
-    if (!ParseUtocHeaderFromBytes(buf, hdr)) {
-        AppendLog(L"[ERR] File .utoc khong hop le.");
-        return false;
-    }
-    if (hdr.dirIndexSize == 0 || hdr.dirIndexOffset + hdr.dirIndexSize > buf.size()) {
-        AppendLog(L"[ERR] File .utoc khong chua DirectoryIndex.");
-        return false;
-    }
+    if (!ParseUtocHeaderFromBytes(buf, hdr)) return false;
+    if (hdr.dirIndexSize == 0 || hdr.dirIndexOffset + hdr.dirIndexSize > buf.size()) return false;
 
     std::vector<uint8_t> dirBytes(buf.begin() + hdr.dirIndexOffset, buf.begin() + hdr.dirIndexOffset + hdr.dirIndexSize);
     if ((hdr.containerFlags & 2) != 0) {
-        std::vector<uint8_t> key;
-        if (!ParseHexKey32(aesHex, key)) {
-            AppendLog(L"[ERR] .utoc bi ma hoa AES. Hay nhap AES Key 64 ky tu hex.");
-            return false;
-        }
-        if (!DecryptAesEcb(key, dirBytes)) {
-            AppendLog(L"[ERR] Giai ma AES that bai.");
-            return false;
-        }
+        if (aesKey.size() != 32 || !DecryptAesEcb(aesKey, dirBytes)) return false;
     }
 
     size_t cur = 0;
@@ -373,10 +366,7 @@ bool ScanUtocDirectory(const std::wstring& utocPath, const std::wstring& aesHex)
 
     std::string mountPoint = readFString();
     int32_t dirCount = readI32();
-    if (dirCount <= 0 || dirCount > 500000) {
-        AppendLog(L"[ERR] Sai AES Key hoac sai cau truc DirectoryIndex.");
-        return false;
-    }
+    if (dirCount <= 0 || dirCount > 500000) return false;
 
     struct DirNode { uint32_t nameIdx, firstChild, nextSibling, firstFile; };
     struct FileNode { uint32_t nameIdx, nextFile, userData; };
@@ -386,20 +376,19 @@ bool ScanUtocDirectory(const std::wstring& utocPath, const std::wstring& aesHex)
         dirs[i] = { readU32(), readU32(), readU32(), readU32() };
     }
     int32_t fileCount = readI32();
+    if (fileCount < 0 || fileCount > 2000000) return false;
     std::vector<FileNode> files(fileCount);
     for (int32_t i = 0; i < fileCount; ++i) {
         files[i] = { readU32(), readU32(), readU32() };
     }
     int32_t strCount = readI32();
+    if (strCount < 0 || strCount > 2000000) return false;
     std::vector<std::string> strings(strCount);
     for (int32_t i = 0; i < strCount; ++i) {
         strings[i] = readFString();
     }
 
-    g_scannedAssets.clear();
-    g_scannedUtocPath = utocPath;
     constexpr uint32_t NONE_IDX = 0xFFFFFFFFu;
-
     struct StackItem { uint32_t idx; std::string path; };
     std::vector<StackItem> stack;
     while (!mountPoint.empty() && mountPoint.back() == '/') mountPoint.pop_back();
@@ -423,7 +412,7 @@ bool ScanUtocDirectory(const std::wstring& utocPath, const std::wstring& aesHex)
                 uint64_t cid = 0;
                 std::memcpy(&cid, buf.data() + hdr.chunkIdsOffset + static_cast<size_t>(tocIdx) * 12, 8);
                 uint8_t ctype = buf[hdr.chunkIdsOffset + static_cast<size_t>(tocIdx) * 12 + 11];
-                g_scannedAssets.push_back({ curPath + "/" + fname, fname, tocIdx, cid, ctype });
+                outAssets.push_back({ utocPath, curPath + "/" + fname, fname, tocIdx, cid, ctype });
             }
             fIdx = f.nextFile;
         }
@@ -435,9 +424,124 @@ bool ScanUtocDirectory(const std::wstring& utocPath, const std::wstring& aesHex)
             stack.push_back({ d.firstChild, curPath });
         }
     }
-
-    AppendLog(L"[OK] Da quet " + std::to_wstring(g_scannedAssets.size()) + L" assets tu " + fs::path(utocPath).filename().wstring());
     return true;
+}
+
+void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
+    if (g_isScanning) return;
+    g_isScanning = true;
+
+    std::thread([paksDir, aesHex]() {
+        PostLog(L"[SCAN] Dang tu dong quet tat ca file .utoc trong: " + paksDir);
+        std::vector<uint8_t> keyBytes;
+        ParseHexKey32(aesHex, keyBytes);
+
+        std::vector<ScannedAsset> allAssets;
+        std::error_code ec;
+        int utocOk = 0;
+        for (const auto& ent : fs::directory_iterator(paksDir, ec)) {
+            if (ent.is_regular_file() && ent.path().extension() == L".utoc") {
+                if (ScanSingleUtoc(ent.path().wstring(), keyBytes, allAssets)) {
+                    ++utocOk;
+                }
+            }
+        }
+
+        // Tu dong nhom cac skin that dang co san tren may theo tung vu khi
+        std::vector<WeaponEntry> updatedWeapons;
+        {
+            std::lock_guard<std::mutex> lk(g_dataMutex);
+            updatedWeapons = g_weapons;
+        }
+
+        for (auto& w : updatedWeapons) {
+            std::string prefixLower = ToLowerAscii(WideToUtf8(w.basePathPrefix));
+            std::string defaultLower = ToLowerAscii(WideToUtf8(w.defaultSubfolder));
+
+            struct SkinAccum {
+                std::string folderOrig;
+                std::wstring utocFile;
+                size_t count = 0;
+            };
+            std::map<std::string, SkinAccum> foundSkins;
+
+            for (const auto& a : allAssets) {
+                std::string pLower = ToLowerAscii(a.path);
+                auto pos = pLower.find(prefixLower);
+                if (pos == std::string::npos) continue;
+
+                size_t subStart = pos + prefixLower.size();
+                auto slashPos = a.path.find('/', subStart);
+                if (slashPos == std::string::npos) continue;
+
+                std::string subFolder = a.path.substr(subStart, slashPos - subStart);
+                std::string subLower = ToLowerAscii(subFolder);
+                if (subFolder.empty() || subLower == defaultLower || subLower == "shared" || subLower == "common") continue;
+
+                auto& acc = foundSkins[subLower];
+                if (acc.count == 0) {
+                    acc.folderOrig = subFolder;
+                    acc.utocFile = a.utocPath;
+                }
+                acc.count++;
+            }
+
+            if (!foundSkins.empty()) {
+                w.skins.clear();
+                for (const auto& [k, acc] : foundSkins) {
+                    SkinOption opt;
+                    opt.folderKeyword = w.basePathPrefix + Utf8ToWide(acc.folderOrig) + L"/";
+                    opt.displayName = Utf8ToWide(acc.folderOrig) + L" (" + std::to_wstring(acc.count) + L" assets)";
+                    opt.utocFile = acc.utocFile;
+                    opt.assetCount = acc.count;
+                    w.skins.push_back(std::move(opt));
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(g_dataMutex);
+            g_scannedAssets = std::move(allAssets);
+            g_weapons = std::move(updatedWeapons);
+        }
+
+        PostLog(L"[SCAN] Hoan tat: doc " + std::to_wstring(utocOk) + L" file .utoc, tong " + std::to_wstring(g_scannedAssets.size()) + L" assets.");
+        g_isScanning = false;
+        PostMessageW(g_hwndMain, WM_SCAN_DONE, 0, 0);
+    }).detach();
+}
+
+void RefreshSkinsForSelectedWeapon() {
+    SendMessageW(g_hListSkins, LB_RESETCONTENT, 0, 0);
+    std::lock_guard<std::mutex> lk(g_dataMutex);
+    int sel = static_cast<int>(SendMessageW(g_hListWeapons, LB_GETCURSEL, 0, 0));
+    if (sel < 0 || sel >= static_cast<int>(g_weapons.size())) return;
+    for (const auto& sk : g_weapons[sel].skins) {
+        SendMessageW(g_hListSkins, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sk.displayName.c_str()));
+    }
+    if (!g_weapons[sel].skins.empty()) {
+        SendMessageW(g_hListSkins, LB_SETCURSEL, 0, 0);
+    }
+}
+
+void RefreshQueueList() {
+    SendMessageW(g_hListQueue, LB_RESETCONTENT, 0, 0);
+    for (const auto& q : g_queue) {
+        std::wstring text = q.weaponName + L"  -->  " + q.skinName;
+        if (q.manualSrcId != 0 && q.manualDstId != 0) {
+            wchar_t buf[64]{};
+            swprintf_s(buf, L" [0x%llX -> 0x%llX]", q.manualSrcId, q.manualDstId);
+            text += buf;
+        }
+        SendMessageW(g_hListQueue, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+    }
+}
+
+bool ContainsInsensitive(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return false;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
+    return it != hay.end();
 }
 
 std::wstring FindPrimaryUtoc(const std::wstring& paksDir) {
@@ -456,182 +560,156 @@ std::wstring FindPrimaryUtoc(const std::wstring& paksDir) {
     return best;
 }
 
-bool ContainsInsensitive(const std::string& hay, const std::string& needle) {
-    if (needle.empty()) return false;
-    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
-                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
-    return it != hay.end();
-}
-
-void RefreshSkinsForSelectedWeapon() {
-    SendMessageW(g_hListSkins, LB_RESETCONTENT, 0, 0);
-    int sel = static_cast<int>(SendMessageW(g_hListWeapons, LB_GETCURSEL, 0, 0));
-    if (sel < 0 || sel >= static_cast<int>(g_weapons.size())) return;
-    for (const auto& sk : g_weapons[sel].skins) {
-        SendMessageW(g_hListSkins, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sk.name.c_str()));
-    }
-    SendMessageW(g_hListSkins, LB_SETCURSEL, 0, 0);
-}
-
-void RefreshQueueList() {
-    SendMessageW(g_hListQueue, LB_RESETCONTENT, 0, 0);
-    for (const auto& q : g_queue) {
-        std::wstring text = q.weaponName + L"  -->  " + q.skinName;
-        if (q.manualSrcId != 0 && q.manualDstId != 0) {
-            wchar_t buf[64]{};
-            swprintf_s(buf, L" [0x%llX -> 0x%llX]", q.manualSrcId, q.manualDstId);
-            text += buf;
-        }
-        SendMessageW(g_hListQueue, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-    }
-}
-
 void ApplyQueuedMods() {
     std::wstring paksDir = GetControlText(g_hEditPaks);
     if (paksDir.empty() || !fs::exists(paksDir)) {
-        AppendLog(L"[ERR] Thu muc Paks khong ton tai.");
+        AppendLogUI(L"[ERR] Thu muc Paks khong ton tai.");
         return;
     }
     if (g_queue.empty()) {
-        AppendLog(L"[WARN] Danh sach mod dang trong. Hay chon vu khi + skin va bam Add Mod.");
-        return;
-    }
-
-    std::wstring utocPath = !g_scannedUtocPath.empty() ? g_scannedUtocPath : FindPrimaryUtoc(paksDir);
-    if (utocPath.empty()) {
-        AppendLog(L"[ERR] Khong tim thay file .utoc nao trong thu muc Paks.");
+        AppendLogUI(L"[WARN] Danh sach mod dang trong. Hay chon vu khi + skin va bam Them / Dat Skin.");
         return;
     }
 
     bool shadowMode = (SendMessageW(g_hRadioShadow, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    std::wstring workUtoc = utocPath;
 
-    if (shadowMode) {
-        fs::path shadowDir = fs::current_path() / L"shadow_paks";
-        fs::create_directories(shadowDir);
-        workUtoc = (shadowDir / (fs::path(utocPath).filename().wstring() + L".swapped")).wstring();
-        fs::copy_file(utocPath, workUtoc, fs::copy_options::overwrite_existing);
-        AppendLog(L"[SHADOW] Da tao ban sao shadow: " + workUtoc);
-    } else {
-        std::wstring bakPath = utocPath + L".bak";
-        if (!fs::exists(bakPath)) {
-            fs::copy_file(utocPath, bakPath);
-            AppendLog(L"[BACKUP] Da tao backup: " + bakPath);
-        }
-    }
-
-    std::fstream fsUtoc(fs::path(workUtoc), std::ios::in | std::ios::out | std::ios::binary);
-    if (!fsUtoc.is_open()) {
-        AppendLog(L"[ERR] Khong mo duoc file de ghi: " + workUtoc + L" (thu Run as Administrator).");
-        return;
-    }
-
-    fsUtoc.seekg(0, std::ios::end);
-    size_t sz = static_cast<size_t>(fsUtoc.tellg());
-    fsUtoc.seekg(0);
-    std::vector<uint8_t> buf(sz);
-    fsUtoc.read(reinterpret_cast<char*>(buf.data()), sz);
-
-    UtocHeaderInfo hdr{};
-    if (!ParseUtocHeaderFromBytes(buf, hdr)) {
-        AppendLog(L"[ERR] Loi doc header .utoc.");
-        return;
-    }
-
-    auto swapEntries = [&](uint32_t idxA, uint32_t idxB) {
-        if (idxA >= hdr.entryCount || idxB >= hdr.entryCount) return;
-        size_t olA = hdr.offsetLengthsOffset + static_cast<size_t>(idxA) * 10;
-        size_t olB = hdr.offsetLengthsOffset + static_cast<size_t>(idxB) * 10;
-        for (size_t i = 0; i < 10; ++i) std::swap(buf[olA + i], buf[olB + i]);
-
-        size_t mA = hdr.chunkMetasOffset + static_cast<size_t>(idxA) * 33;
-        size_t mB = hdr.chunkMetasOffset + static_cast<size_t>(idxB) * 33;
-        if (mA + 33 <= buf.size() && mB + 33 <= buf.size()) {
-            for (size_t i = 0; i < 33; ++i) std::swap(buf[mA + i], buf[mB + i]);
-        }
-    };
-
-    int totalSwapped = 0;
+    // Nhom cac mod theo file .utoc dich
+    std::map<std::wstring, std::vector<QueuedMod>> modsByUtoc;
+    std::wstring fallbackUtoc = FindPrimaryUtoc(paksDir);
     for (const auto& q : g_queue) {
-        if (q.manualSrcId != 0 && q.manualDstId != 0) {
-            std::vector<uint32_t> sIdx, dIdx;
-            for (uint32_t i = 0; i < hdr.entryCount; ++i) {
-                uint64_t cid = 0;
-                std::memcpy(&cid, buf.data() + hdr.chunkIdsOffset + static_cast<size_t>(i) * 12, 8);
-                if (cid == q.manualSrcId) sIdx.push_back(i);
-                if (cid == q.manualDstId) dIdx.push_back(i);
-            }
-            size_t cnt = std::min(sIdx.size(), dIdx.size());
-            for (size_t k = 0; k < cnt; ++k) {
-                swapEntries(sIdx[k], dIdx[k]);
-                ++totalSwapped;
-            }
-            AppendLog(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (" + std::to_wstring(cnt) + L" chunks)");
+        std::wstring u = !q.targetUtoc.empty() ? q.targetUtoc : fallbackUtoc;
+        if (!u.empty()) modsByUtoc[u].push_back(q);
+    }
+
+    int grandTotal = 0;
+    std::wstring lastUtocName, lastShadowOut;
+
+    for (const auto& [utocPath, modList] : modsByUtoc) {
+        std::wstring workUtoc = utocPath;
+        if (shadowMode) {
+            fs::path shadowDir = fs::current_path() / L"shadow_paks";
+            fs::create_directories(shadowDir);
+            workUtoc = (shadowDir / (fs::path(utocPath).filename().wstring() + L".swapped")).wstring();
+            fs::copy_file(utocPath, workUtoc, fs::copy_options::overwrite_existing);
+            AppendLogUI(L"[SHADOW] Tao ban shadow: " + workUtoc);
+            lastUtocName = fs::path(utocPath).filename().wstring();
+            lastShadowOut = workUtoc;
         } else {
-            if (g_scannedAssets.empty()) {
-                AppendLog(L"[WARN] Can Scan .utoc (co AES Key) hoac nhap ChunkId cho " + q.weaponName);
-                continue;
+            std::wstring bakPath = utocPath + L".bak";
+            if (!fs::exists(bakPath)) {
+                fs::copy_file(utocPath, bakPath);
+                AppendLogUI(L"[BACKUP] Da tao backup: " + bakPath);
             }
-            std::string srcKw = WideToUtf8(q.sourceKeyword);
-            std::string dstKw = WideToUtf8(q.targetKeyword);
-            std::vector<const ScannedAsset*> srcList, dstList;
-            for (const auto& a : g_scannedAssets) {
-                if (ContainsInsensitive(a.path, srcKw)) srcList.push_back(&a);
-                if (ContainsInsensitive(a.path, dstKw)) dstList.push_back(&a);
+        }
+
+        std::fstream fsUtoc{fs::path(workUtoc), std::ios::in | std::ios::out | std::ios::binary};
+        if (!fsUtoc.is_open()) {
+            AppendLogUI(L"[ERR] Khong mo duoc file de ghi: " + workUtoc + L" (chay Run as Administrator).");
+            continue;
+        }
+
+        fsUtoc.seekg(0, std::ios::end);
+        size_t sz = static_cast<size_t>(fsUtoc.tellg());
+        fsUtoc.seekg(0);
+        std::vector<uint8_t> buf(sz);
+        fsUtoc.read(reinterpret_cast<char*>(buf.data()), sz);
+
+        UtocHeaderInfo hdr{};
+        if (!ParseUtocHeaderFromBytes(buf, hdr)) {
+            AppendLogUI(L"[ERR] Loi doc header .utoc: " + workUtoc);
+            continue;
+        }
+
+        auto swapEntries = [&](uint32_t idxA, uint32_t idxB) {
+            if (idxA >= hdr.entryCount || idxB >= hdr.entryCount) return;
+            size_t olA = hdr.offsetLengthsOffset + static_cast<size_t>(idxA) * 10;
+            size_t olB = hdr.offsetLengthsOffset + static_cast<size_t>(idxB) * 10;
+            for (size_t i = 0; i < 10; ++i) std::swap(buf[olA + i], buf[olB + i]);
+
+            size_t mA = hdr.chunkMetasOffset + static_cast<size_t>(idxA) * 33;
+            size_t mB = hdr.chunkMetasOffset + static_cast<size_t>(idxB) * 33;
+            if (mA + 33 <= buf.size() && mB + 33 <= buf.size()) {
+                for (size_t i = 0; i < 33; ++i) std::swap(buf[mA + i], buf[mB + i]);
             }
-            int pairs = 0;
-            for (const auto* sa : srcList) {
-                for (const auto* da : dstList) {
-                    if (sa->chunkType == da->chunkType && (sa->fileName == da->fileName ||
-                        (sa->fileName.find("Mesh") != std::string::npos && da->fileName.find("Mesh") != std::string::npos) ||
-                        (sa->fileName.find("MI") != std::string::npos && da->fileName.find("MI") != std::string::npos))) {
-                        swapEntries(sa->tocIndex, da->tocIndex);
-                        ++pairs;
-                        ++totalSwapped;
-                        break;
+        };
+
+        std::lock_guard<std::mutex> lk(g_dataMutex);
+        for (const auto& q : modList) {
+            if (q.manualSrcId != 0 && q.manualDstId != 0) {
+                std::vector<uint32_t> sIdx, dIdx;
+                for (uint32_t i = 0; i < hdr.entryCount; ++i) {
+                    uint64_t cid = 0;
+                    std::memcpy(&cid, buf.data() + hdr.chunkIdsOffset + static_cast<size_t>(i) * 12, 8);
+                    if (cid == q.manualSrcId) sIdx.push_back(i);
+                    if (cid == q.manualDstId) dIdx.push_back(i);
+                }
+                size_t cnt = std::min(sIdx.size(), dIdx.size());
+                for (size_t k = 0; k < cnt; ++k) {
+                    swapEntries(sIdx[k], dIdx[k]);
+                    ++grandTotal;
+                }
+                AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (" + std::to_wstring(cnt) + L" chunks)");
+            } else {
+                std::string srcKw = WideToUtf8(q.sourceKeyword);
+                std::string dstKw = WideToUtf8(q.targetKeyword);
+                std::vector<const ScannedAsset*> srcList, dstList;
+                for (const auto& a : g_scannedAssets) {
+                    if (a.utocPath != utocPath) continue;
+                    if (ContainsInsensitive(a.path, srcKw)) srcList.push_back(&a);
+                    if (ContainsInsensitive(a.path, dstKw)) dstList.push_back(&a);
+                }
+                int pairs = 0;
+                for (const auto* sa : srcList) {
+                    for (const auto* da : dstList) {
+                        if (sa->chunkType == da->chunkType && (sa->fileName == da->fileName ||
+                            (sa->fileName.find("Mesh") != std::string::npos && da->fileName.find("Mesh") != std::string::npos) ||
+                            (sa->fileName.find("MI") != std::string::npos && da->fileName.find("MI") != std::string::npos) ||
+                            (sa->fileName.find("Tex") != std::string::npos && da->fileName.find("Tex") != std::string::npos))) {
+                            swapEntries(sa->tocIndex, da->tocIndex);
+                            ++pairs;
+                            ++grandTotal;
+                            break;
+                        }
                     }
                 }
+                AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (auto-paired " + std::to_wstring(pairs) + L" chunks)");
             }
-            AppendLog(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (auto-paired " + std::to_wstring(pairs) + L" chunks)");
         }
+
+        fsUtoc.seekp(0);
+        fsUtoc.write(reinterpret_cast<const char*>(buf.data()), buf.size());
+        fsUtoc.flush();
+        fsUtoc.close();
     }
 
-    fsUtoc.seekp(0);
-    fsUtoc.write(reinterpret_cast<const char*>(buf.data()), buf.size());
-    fsUtoc.flush();
-    fsUtoc.close();
-
-    if (shadowMode) {
-        std::wstring utocName = fs::path(utocPath).filename().wstring();
+    if (shadowMode && !lastUtocName.empty()) {
         std::wstring iniPath = (fs::current_path() / L"shadow_config.ini").wstring();
-        WritePrivateProfileStringW(L"Shadow", L"TargetUtoc", utocName.c_str(), iniPath.c_str());
-        WritePrivateProfileStringW(L"Shadow", L"ShadowUtocPath", workUtoc.c_str(), iniPath.c_str());
+        WritePrivateProfileStringW(L"Shadow", L"TargetUtoc", lastUtocName.c_str(), iniPath.c_str());
+        WritePrivateProfileStringW(L"Shadow", L"ShadowUtocPath", lastShadowOut.c_str(), iniPath.c_str());
         WritePrivateProfileStringW(L"Shadow", L"RedirectAfterOpen", L"1", iniPath.c_str());
 
         HKEY hKey = nullptr;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\ShadowUtocFilter\\Parameters",
                             0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-            std::wstring ntShadow = L"\\??\\" + workUtoc;
-            RegSetValueExW(hKey, L"TargetUtoc", 0, REG_SZ, reinterpret_cast<const BYTE*>(utocName.c_str()),
-                           static_cast<DWORD>((utocName.size() + 1) * sizeof(wchar_t)));
+            std::wstring ntShadow = L"\\??\\" + lastShadowOut;
+            RegSetValueExW(hKey, L"TargetUtoc", 0, REG_SZ, reinterpret_cast<const BYTE*>(lastUtocName.c_str()),
+                           static_cast<DWORD>((lastUtocName.size() + 1) * sizeof(wchar_t)));
             RegSetValueExW(hKey, L"ShadowUtocPath", 0, REG_SZ, reinterpret_cast<const BYTE*>(ntShadow.c_str()),
                            static_cast<DWORD>((ntShadow.size() + 1) * sizeof(wchar_t)));
             DWORD redir = 1;
             RegSetValueExW(hKey, L"RedirectAfterOpen", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&redir), sizeof(redir));
             RegCloseKey(hKey);
-            AppendLog(L"[REG] Da cap nhat Registry cho ShadowUtocFilter.sys.");
-        } else {
-            AppendLog(L"[INFO] Bo qua ghi Registry Kernel (can quyen Admin neu dung Minifilter).");
+            AppendLogUI(L"[REG] Da cap nhat Registry cho ShadowUtocFilter.sys.");
         }
     }
 
-    AppendLog(L"[DONE] Hoan tat Apply (" + std::to_wstring(totalSwapped) + L" chunks da swap).");
+    AppendLogUI(L"[DONE] Hoan tat Apply (" + std::to_wstring(grandTotal) + L" chunks da swap).");
 }
 
 void RestoreBackups() {
     std::wstring paksDir = GetControlText(g_hEditPaks);
     if (paksDir.empty() || !fs::exists(paksDir)) {
-        AppendLog(L"[ERR] Thu muc Paks khong ton tai.");
+        AppendLogUI(L"[ERR] Thu muc Paks khong ton tai.");
         return;
     }
     int count = 0;
@@ -642,17 +720,18 @@ void RestoreBackups() {
             orig.replace_extension(L"");
             fs::copy_file(ent.path(), orig, fs::copy_options::overwrite_existing, ec);
             if (!ec) {
-                AppendLog(L"[RESTORE] " + orig.filename().wstring());
+                AppendLogUI(L"[RESTORE] " + orig.filename().wstring());
                 ++count;
             }
         }
     }
-    AppendLog(count > 0 ? L"[OK] Da khoi phuc xong." : L"[INFO] Khong tim thay file .bak nao.");
+    AppendLogUI(count > 0 ? L"[OK] Da khoi phuc xong." : L"[INFO] Khong tim thay file .bak nao.");
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
+        g_hwndMain = hwnd;
         g_hFont = CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         auto makeCtrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) -> HWND {
@@ -663,12 +742,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         };
 
         makeCtrl(L"STATIC", L"Thu muc Paks:", 0, 14, 14, 100, 22, 0);
-        g_hEditPaks = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 120, 12, 470, 24, IDC_EDIT_PAKS);
-        makeCtrl(L"BUTTON", L"Browse...", 0, 600, 11, 90, 26, IDC_BTN_BROWSE);
+        g_hEditPaks = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 120, 12, 540, 24, IDC_EDIT_PAKS);
+        makeCtrl(L"BUTTON", L"Browse...", 0, 670, 11, 100, 26, IDC_BTN_BROWSE);
 
-        makeCtrl(L"STATIC", L"AES Key (Hex):", 0, 14, 46, 100, 22, 0);
-        g_hEditAes = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 120, 44, 470, 24, IDC_EDIT_AES);
-        makeCtrl(L"BUTTON", L"Scan .utoc", 0, 600, 43, 90, 26, IDC_BTN_SCAN);
+        makeCtrl(L"STATIC", L"AES Key (Auto):", 0, 14, 46, 100, 22, 0);
+        g_hEditAes = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 120, 44, 540, 24, IDC_EDIT_AES);
+        makeCtrl(L"BUTTON", L"Quet lai Skin", 0, 670, 43, 100, 26, IDC_BTN_SCAN);
 
         makeCtrl(L"STATIC", L"Che do Apply:", 0, 14, 78, 100, 22, 0);
         g_hRadioDirect = makeCtrl(L"BUTTON", L"Direct .utoc Swap (Auto .bak)", BS_AUTORADIOBUTTON | WS_GROUP, 120, 77, 230, 22, IDC_RADIO_DIRECT);
@@ -678,17 +757,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         makeCtrl(L"STATIC", L"1. Chon Vu Khi:", 0, 14, 112, 180, 20, 0);
         g_hListWeapons = makeCtrl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 14, 134, 190, 180, IDC_LIST_WEAPONS);
 
-        makeCtrl(L"STATIC", L"2. Chon Skin:", 0, 218, 112, 230, 20, 0);
-        g_hListSkins = makeCtrl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 218, 134, 240, 180, IDC_LIST_SKINS);
+        makeCtrl(L"STATIC", L"2. Skin co san tren may:", 0, 218, 112, 240, 20, 0);
+        g_hListSkins = makeCtrl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 218, 134, 260, 180, IDC_LIST_SKINS);
 
-        makeCtrl(L"STATIC", L"Hoac ChunkId tuy chon (bo trong neu dung Auto-Pair):", 0, 472, 112, 300, 20, 0);
-        makeCtrl(L"STATIC", L"Source ID:", 0, 472, 140, 75, 20, 0);
-        g_hEditSrcId = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 550, 138, 220, 24, IDC_EDIT_SRC_ID);
-        makeCtrl(L"STATIC", L"Target ID:", 0, 472, 174, 75, 20, 0);
-        g_hEditDstId = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 550, 172, 220, 24, IDC_EDIT_DST_ID);
+        makeCtrl(L"STATIC", L"ChunkId tuy chon (de trong de tu ghep):", 0, 492, 112, 280, 20, 0);
+        makeCtrl(L"STATIC", L"Source ID:", 0, 492, 140, 70, 20, 0);
+        g_hEditSrcId = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 565, 138, 205, 24, IDC_EDIT_SRC_ID);
+        makeCtrl(L"STATIC", L"Target ID:", 0, 492, 174, 70, 20, 0);
+        g_hEditDstId = makeCtrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 565, 172, 205, 24, IDC_EDIT_DST_ID);
 
-        makeCtrl(L"BUTTON", L"Them / Dat Skin >>", 0, 472, 214, 145, 32, IDC_BTN_ADD_MOD);
-        makeCtrl(L"BUTTON", L"Xoa khoi danh sach", 0, 625, 214, 145, 32, IDC_BTN_REMOVE_MOD);
+        makeCtrl(L"BUTTON", L"Them / Dat Skin >>", 0, 492, 214, 136, 32, IDC_BTN_ADD_MOD);
+        makeCtrl(L"BUTTON", L"Xoa mod chon", 0, 634, 214, 136, 32, IDC_BTN_REMOVE_MOD);
 
         makeCtrl(L"STATIC", L"3. Danh sach Mod se Apply:", 0, 14, 324, 250, 20, 0);
         g_hListQueue = makeCtrl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL, 14, 346, 756, 110, IDC_LIST_QUEUE);
@@ -703,15 +782,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(g_hListWeapons, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.name.c_str()));
         }
         SendMessageW(g_hListWeapons, LB_SETCURSEL, 0, 0);
-        RefreshSkinsForSelectedWeapon();
+
+        std::wstring aesKey = AutoDetectAesKey();
+        SetWindowTextW(g_hEditAes, aesKey.c_str());
 
         std::wstring detected = AutoDetectPaksDir();
         if (!detected.empty()) {
             SetWindowTextW(g_hEditPaks, detected.c_str());
-            AppendLog(L"[INIT] Phat hien thu muc Paks: " + detected);
+            AppendLogUI(L"[INIT] Phat hien thu muc Paks: " + detected);
+            StartBackgroundScan(detected, aesKey);
         } else {
-            AppendLog(L"[INIT] Hay chon thu muc ShooterGame\\Content\\Paks.");
+            AppendLogUI(L"[INIT] Chua tu tim thay thu muc game. Hay bam Browse... chon ShooterGame\\Content\\Paks.");
         }
+        return 0;
+    }
+
+    case WM_LOG_LINE: {
+        auto* p = reinterpret_cast<std::wstring*>(lParam);
+        if (p) {
+            AppendLogUI(*p);
+            delete p;
+        }
+        return 0;
+    }
+
+    case WM_SCAN_DONE: {
+        RefreshSkinsForSelectedWeapon();
         return 0;
     }
 
@@ -731,37 +827,47 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 wchar_t pathBuf[MAX_PATH]{};
                 if (SHGetPathFromIDListW(pidl, pathBuf)) {
                     SetWindowTextW(g_hEditPaks, pathBuf);
+                    StartBackgroundScan(pathBuf, GetControlText(g_hEditAes));
                 }
                 CoTaskMemFree(pidl);
             }
         } else if (id == IDC_BTN_SCAN) {
             std::wstring paksDir = GetControlText(g_hEditPaks);
             if (paksDir.empty() || !fs::exists(paksDir)) {
-                AppendLog(L"[ERR] Thu muc Paks khong hop le.");
+                AppendLogUI(L"[ERR] Thu muc Paks khong hop le.");
             } else {
-                std::wstring utoc = FindPrimaryUtoc(paksDir);
-                if (utoc.empty()) {
-                    AppendLog(L"[ERR] Khong tim thay file .utoc trong thu muc Paks.");
-                } else {
-                    ScanUtocDirectory(utoc, GetControlText(g_hEditAes));
-                }
+                StartBackgroundScan(paksDir, GetControlText(g_hEditAes));
             }
         } else if (id == IDC_BTN_ADD_MOD) {
+            std::lock_guard<std::mutex> lk(g_dataMutex);
             int wSel = static_cast<int>(SendMessageW(g_hListWeapons, LB_GETCURSEL, 0, 0));
             int sSel = static_cast<int>(SendMessageW(g_hListSkins, LB_GETCURSEL, 0, 0));
-            if (wSel < 0 || sSel < 0) return 0;
+            if (wSel < 0 || wSel >= static_cast<int>(g_weapons.size())) return 0;
 
             const auto& weapon = g_weapons[wSel];
-            const auto& skin = weapon.skins[sSel];
             uint64_t srcId = ParseHexOrDec64(GetControlText(g_hEditSrcId));
             uint64_t dstId = ParseHexOrDec64(GetControlText(g_hEditDstId));
 
+            std::wstring skinName = L"Custom ChunkId";
+            std::wstring dstKw;
+            std::wstring utocFile;
+            if (sSel >= 0 && sSel < static_cast<int>(weapon.skins.size())) {
+                skinName = weapon.skins[sSel].displayName;
+                dstKw = weapon.skins[sSel].folderKeyword;
+                utocFile = weapon.skins[sSel].utocFile;
+            } else if (srcId == 0 || dstId == 0) {
+                AppendLogUI(L"[WARN] Vu khi nay chua quet duoc skin. Hay chon dung Paks va bam Quet lai Skin.");
+                return 0;
+            }
+
+            std::wstring srcKw = weapon.basePathPrefix + weapon.defaultSubfolder + L"/";
             bool replaced = false;
             for (auto& q : g_queue) {
                 if (q.weaponName == weapon.name) {
-                    q.skinName = skin.name;
-                    q.sourceKeyword = weapon.defaultKeyword;
-                    q.targetKeyword = skin.keyword;
+                    q.skinName = skinName;
+                    q.sourceKeyword = srcKw;
+                    q.targetKeyword = dstKw;
+                    q.targetUtoc = utocFile;
                     q.manualSrcId = srcId;
                     q.manualDstId = dstId;
                     replaced = true;
@@ -769,7 +875,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (!replaced) {
-                g_queue.push_back({ weapon.name, skin.name, weapon.defaultKeyword, skin.keyword, srcId, dstId });
+                g_queue.push_back({ weapon.name, skinName, srcKw, dstKw, utocFile, srcId, dstId });
             }
             RefreshQueueList();
         } else if (id == IDC_BTN_REMOVE_MOD) {
@@ -811,7 +917,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     RegisterClassExW(&wc);
 
     g_hwndMain = CreateWindowExW(
-        0, wc.lpszClassName, L"VAL Cosmetic Swapper - Setting & Skin Modder",
+        0, wc.lpszClassName, L"VAL Cosmetic Swapper - Auto Skin Scanner & Modder",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 800, 675,
         nullptr, nullptr, hInstance, nullptr
