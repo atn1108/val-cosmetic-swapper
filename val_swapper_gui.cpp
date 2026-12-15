@@ -834,21 +834,31 @@ void ApplyQueuedMods() {
                     dstSkinToken = ToLowerAscii((sl != std::string::npos) ? tmp.substr(sl + 1) : tmp);
                 }
 
+                std::string weaponPrefixLower = ToLowerAscii(weaponPrefix);
+                std::string baseDir1 = weaponPrefixLower + "base/";
+                std::string baseDir2 = weaponPrefixLower + "standard/";
+                std::string baseDir3 = weaponPrefixLower + "default/";
+                std::string baseDir4 = weaponPrefixLower + "themes/base/";
+                std::string baseDir5 = weaponPrefixLower + "themes/standard/";
+
                 for (const auto& a : g_scannedAssets) {
                     if (a.utocPath != utocPath) continue;
                     if (ContainsInsensitive(a.path, dstKw)) {
                         dstList.push_back(&a);
                     } else if (ContainsInsensitive(a.path, weaponPrefix)) {
                         std::string pl = ToLowerAscii(a.path);
-                        if (pl.find("/base/") != std::string::npos ||
-                            pl.find("/standard/") != std::string::npos ||
-                            pl.find("/default/") != std::string::npos ||
-                            pl.find("_base_") != std::string::npos ||
-                            pl.find("_standard_") != std::string::npos ||
-                            pl.find("_s0_") != std::string::npos) {
+                        if (pl.find(baseDir1) != std::string::npos ||
+                            pl.find(baseDir2) != std::string::npos ||
+                            pl.find(baseDir3) != std::string::npos ||
+                            pl.find(baseDir4) != std::string::npos ||
+                            pl.find(baseDir5) != std::string::npos) {
                             srcExact.push_back(&a);
                         } else if (pl.find("/themes/") == std::string::npos && pl.find("/skins/") == std::string::npos) {
-                            srcFallback.push_back(&a);
+                            // Chi lay file nam truc tiep duoi weaponPrefix (khong nam trong thu muc skin khac)
+                            auto pos = pl.find(weaponPrefixLower);
+                            if (pos != std::string::npos && pl.find('/', pos + weaponPrefixLower.size()) == std::string::npos) {
+                                srcFallback.push_back(&a);
+                            }
                         }
                     }
                 }
