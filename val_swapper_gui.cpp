@@ -1005,6 +1005,38 @@ void ApplyQueuedMods() {
         }
     }
 
+    if (grandTotal == 0) {
+        std::lock_guard<std::mutex> lk(g_dataMutex);
+        for (const auto& q : g_queue) {
+            std::string weaponCode = ToLowerAscii(WideToUtf8(q.sourceKeyword));
+            weaponCode.erase(std::remove(weaponCode.begin(), weaponCode.end(), '/'), weaponCode.end());
+            std::string dstKw = WideToUtf8(q.targetKeyword);
+
+            std::map<std::wstring, int> srcByUtoc, dstByUtoc;
+            std::wstring sampleSrc, sampleDst;
+            for (const auto& a : g_scannedAssets) {
+                std::string pl = ToLowerAscii(a.path);
+                std::string fl = ToLowerAscii(a.fileName);
+                std::wstring uname = fs::path(a.utocPath).filename().wstring();
+                if (ContainsInsensitive(a.path, dstKw)) {
+                    dstByUtoc[uname]++;
+                    if (sampleDst.empty()) sampleDst = uname + L" :: " + Utf8ToWide(a.path);
+                } else if (pl.find("/" + weaponCode + "/") != std::string::npos &&
+                           (pl.find("/base/") != std::string::npos || pl.find("/standard/") != std::string::npos ||
+                            fl.rfind(weaponCode + "_base_", 0) == 0 || fl.rfind(weaponCode + "_standard_", 0) == 0 ||
+                            fl.rfind(weaponCode + "_s0_", 0) == 0 || fl.rfind("gn_" + weaponCode + "_s0_", 0) == 0)) {
+                    srcByUtoc[uname]++;
+                    if (sampleSrc.empty()) sampleSrc = uname + L" :: " + Utf8ToWide(a.path);
+                }
+            }
+            AppendLogUI(L"[DIAG] " + q.weaponName + L" -> " + q.skinName);
+            for (const auto& [u, c] : srcByUtoc) AppendLogUI(L"  [SRC-UTOC] " + u + L" (" + std::to_wstring(c) + L" files)");
+            for (const auto& [u, c] : dstByUtoc) AppendLogUI(L"  [DST-UTOC] " + u + L" (" + std::to_wstring(c) + L" files)");
+            if (!sampleSrc.empty()) AppendLogUI(L"  [SAMPLE-SRC] " + sampleSrc);
+            if (!sampleDst.empty()) AppendLogUI(L"  [SAMPLE-DST] " + sampleDst);
+        }
+    }
+
     AppendLogUI(L"[DONE] Hoan tat Apply (" + std::to_wstring(grandTotal) + L" chunks da swap).");
 }
 
