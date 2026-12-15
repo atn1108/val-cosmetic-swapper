@@ -427,25 +427,160 @@ bool ScanSingleUtoc(const std::wstring& utocPath, const std::vector<uint8_t>& ae
     return true;
 }
 
+bool ScanSinglePak(const std::wstring& pakPath, const std::vector<uint8_t>& aesKey, std::vector<ScannedAsset>& outAssets) {
+    std::ifstream ifs{fs::path(pakPath), std::ios::binary | std::ios::ate};
+    if (!ifs.is_open()) return false;
+    int64_t fileSize = static_cast<int64_t>(ifs.tellg());
+    if (fileSize < 64) return false;
+
+    int64_t tailSize = std::min<int64_t>(fileSize, 512);
+    ifs.seekg(fileSize - tailSize);
+    std::vector<uint8_t> tail(static_cast<size_t>(tailSize));
+    ifs.read(reinterpret_cast<char*>(tail.data()), tailSize);
+
+    // Tim FPakInfo magic 0x5A6F12E1 tu cuoi file
+    int magicPos = -1;
+    for (int i = static_cast<int>(tail.size()) - 44; i >= 17; --i) {
+        uint32_t m = 0;
+        std::memcpy(&m, tail.data() + i, 4);
+        if (m == 0x5A6F12E1u) {
+            magicPos = i;
+            break;
+        }
+    }
+    if (magicPos < 17) return false;
+
+    uint8_t bEncrypted = tail[magicPos - 1];
+    int32_t version = 0;
+    int64_t indexOffset = 0;
+    int64_t indexSize = 0;
+    std::memcpy(&version, tail.data() + magicPos + 4, 4);
+    std::memcpy(&indexOffset, tail.data() + magicPos + 8, 8);
+    std::memcpy(&indexSize, tail.data() + magicPos + 16, 8);
+
+    if (indexOffset <= 0 || indexSize <= 0 || indexOffset + indexSize > fileSize) return false;
+
+    std::vector<uint8_t> idxBuf(static_cast<size_t>(indexSize));
+    ifs.seekg(indexOffset);
+    ifs.read(reinterpret_cast<char*>(idxBuf.data()), indexSize);
+
+    if (bEncrypted) {
+        if (aesKey.size() != 32 || (idxBuf.size() % 16) != 0 || !DecryptAesEcb(aesKey, idxBuf)) {
+            return false;
+        }
+    }
+
+    auto makeReader = [](const std::vector<uint8_t>& b) {
+        struct R {
+            const std::vector<uint8_t>& buf;
+            size_t cur = 0;
+            int32_t i32() {
+                if (cur + 4 > buf.size()) return 0;
+                int32_t v = 0; std::memcpy(&v, buf.data() + cur, 4); cur += 4; return v;
+            }
+            int64_t i64() {
+                if (cur + 8 > buf.size()) return 0;
+                int64_t v = 0; std::memcpy(&v, buf.data() + cur, 8); cur += 8; return v;
+            }
+            uint64_t u64() {
+                if (cur + 8 > buf.size()) return 0;
+                uint64_t v = 0; std::memcpy(&v, buf.data() + cur, 8); cur += 8; return v;
+            }
+            std::string fstr() {
+                int32_t len = i32();
+                if (len == 0) return {};
+                if (len > 0) {
+                    if (cur + static_cast<size_t>(len) > buf.size()) return {};
+                    std::string s(reinterpret_cast<const char*>(buf.data() + cur), len > 1 ? len - 1 : 0);
+                    cur += static_cast<size_t>(len);
+                    return s;
+                } else {
+                    size_t bytes = static_cast<size_t>(-len) * 2;
+                    if (cur + bytes > buf.size()) return {};
+                    std::wstring w(reinterpret_cast<const wchar_t*>(buf.data() + cur), (-len) > 1 ? (-len - 1) : 0);
+                    cur += bytes;
+                    return WideToUtf8(w);
+                }
+            }
+        };
+        return R{ b, 0 };
+    };
+
+    auto r = makeReader(idxBuf);
+    std::string mountPoint = r.fstr();
+    int32_t numEntries = r.i32();
+    if (numEntries < 0 || numEntries > 5000000) return false;
+
+    if (version >= 10) {
+        (void)r.u64(); // PathHashSeed
+        int32_t hasPathHash = r.i32();
+        if (hasPathHash != 0) {
+            r.cur += 8 + 8 + 20;
+        }
+        int32_t hasFullDir = r.i32();
+        if (hasFullDir == 0) return false;
+
+        int64_t fullDirOff = r.i64();
+        int64_t fullDirSize = r.i64();
+        if (fullDirOff <= 0 || fullDirSize <= 0 || fullDirOff + fullDirSize > fileSize) return false;
+
+        std::vector<uint8_t> dirBuf(static_cast<size_t>(fullDirSize));
+        ifs.seekg(fullDirOff);
+        ifs.read(reinterpret_cast<char*>(dirBuf.data()), fullDirSize);
+        if (bEncrypted) {
+            if ((dirBuf.size() % 16) != 0 || !DecryptAesEcb(aesKey, dirBuf)) return false;
+        }
+
+        auto dr = makeReader(dirBuf);
+        int32_t dirCount = dr.i32();
+        if (dirCount < 0 || dirCount > 500000) return false;
+
+        for (int32_t d = 0; d < dirCount; ++d) {
+            std::string dirName = dr.fstr();
+            int32_t fCount = dr.i32();
+            if (fCount < 0 || fCount > 500000) break;
+            for (int32_t f = 0; f < fCount; ++f) {
+                std::string fname = dr.fstr();
+                int32_t encodedOff = dr.i32();
+                std::string fullPath = dirName;
+                if (!fullPath.empty() && fullPath.back() != '/') fullPath += "/";
+                fullPath += fname;
+                outAssets.push_back({ pakPath, fullPath, fname, static_cast<uint32_t>(encodedOff), 0, 1 });
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
     if (g_isScanning) return;
     g_isScanning = true;
 
     std::thread([paksDir, aesHex]() {
-        PostLog(L"[SCAN] Dang tu dong quet tat ca file .utoc trong: " + paksDir);
+        PostLog(L"[SCAN] Dang tu dong quet tat ca file .pak va .utoc trong: " + paksDir);
         std::vector<uint8_t> keyBytes;
         ParseHexKey32(aesHex, keyBytes);
 
         std::vector<ScannedAsset> allAssets;
         std::error_code ec;
-        int utocOk = 0;
+        int utocFound = 0, utocOk = 0;
+        int pakFound = 0, pakOk = 0;
+
         for (const auto& ent : fs::directory_iterator(paksDir, ec)) {
-            if (ent.is_regular_file() && ent.path().extension() == L".utoc") {
-                if (ScanSingleUtoc(ent.path().wstring(), keyBytes, allAssets)) {
-                    ++utocOk;
-                }
+            if (!ent.is_regular_file()) continue;
+            auto ext = ent.path().extension().wstring();
+            if (_wcsicmp(ext.c_str(), L".utoc") == 0) {
+                ++utocFound;
+                if (ScanSingleUtoc(ent.path().wstring(), keyBytes, allAssets)) ++utocOk;
+            } else if (_wcsicmp(ext.c_str(), L".pak") == 0) {
+                ++pakFound;
+                if (ScanSinglePak(ent.path().wstring(), keyBytes, allAssets)) ++pakOk;
             }
         }
+
+        PostLog(L"[INFO] Tim thay " + std::to_wstring(pakFound) + L" file .pak (doc duoc " + std::to_wstring(pakOk) +
+                L") va " + std::to_wstring(utocFound) + L" file .utoc (doc duoc " + std::to_wstring(utocOk) + L").");
 
         // Tu dong nhom cac skin that dang co san tren may theo tung vu khi
         std::vector<WeaponEntry> updatedWeapons;
@@ -505,7 +640,7 @@ void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
             g_weapons = std::move(updatedWeapons);
         }
 
-        PostLog(L"[SCAN] Hoan tat: doc " + std::to_wstring(utocOk) + L" file .utoc, tong " + std::to_wstring(g_scannedAssets.size()) + L" assets.");
+        PostLog(L"[SCAN] Hoan tat: tong " + std::to_wstring(g_scannedAssets.size()) + L" assets da quet.");
         g_isScanning = false;
         PostMessageW(g_hwndMain, WM_SCAN_DONE, 0, 0);
     }).detach();
