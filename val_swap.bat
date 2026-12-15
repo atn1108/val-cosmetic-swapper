@@ -376,6 +376,7 @@ while ($true) {
     Write-Host "[5] Khoi phuc toan bo .utoc goc tu .bak"
     Write-Host "[6] Cai dat duong dan Paks & AES Key"
     Write-Host "[7] Xuat Shadow .utoc + shadow_config.ini (Khong sua file goc tren dia)"
+    Write-Host "[8] Ghi cau hinh Registry cho Kernel Minifilter (ShadowUtocFilter.sys)"
     Write-Host "[0] Thoat"
     $choice = Read-Host "Chon chuc nang"
 
@@ -478,6 +479,30 @@ while ($true) {
                 $iniPath = Join-Path $scriptDir "shadow_config.ini"
                 [System.IO.File]::WriteAllText($iniPath, $iniContent, [System.Text.Encoding]::ASCII)
                 Write-Host "[OK] Da ghi $iniPath de dung voi libshadow_utoc_hook.dll" -ForegroundColor Green
+                Pause
+            }
+            "8" {
+                $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\ShadowUtocFilter\Parameters"
+                if (-not (Test-Path $regPath)) {
+                    New-Item -Path $regPath -Force | Out-Null
+                }
+                $utocName = Read-Host "Nhap ten TargetUtoc (mac dinh: pakchunk0-WindowsClient.utoc)"
+                if ([string]::IsNullOrWhiteSpace($utocName)) { $utocName = "pakchunk0-WindowsClient.utoc" }
+                $defaultShadow = Join-Path (Join-Path $scriptDir "shadow_paks") ($utocName + ".swapped")
+                $shadowWinPath = Read-Host ("Nhap duong dan .utoc.swapped (Enter de dung [{0}])" -f $defaultShadow)
+                if ([string]::IsNullOrWhiteSpace($shadowWinPath)) { $shadowWinPath = $defaultShadow }
+                $shadowWinPath = $shadowWinPath.Trim('"')
+                $ntShadowPath = if ($shadowWinPath.StartsWith("\??\")) { $shadowWinPath } else { "\??\$shadowWinPath" }
+                $redirAfter = Read-Host "RedirectAfterOpen (mac dinh: 1)"
+                if ([string]::IsNullOrWhiteSpace($redirAfter)) { $redirAfter = 1 }
+
+                Set-ItemProperty -Path $regPath -Name "TargetUtoc" -Value $utocName -Type String
+                Set-ItemProperty -Path $regPath -Name "ShadowUtocPath" -Value $ntShadowPath -Type String
+                Set-ItemProperty -Path $regPath -Name "RedirectAfterOpen" -Value ([int]$redirAfter) -Type DWord
+                Write-Host "[OK] Da ghi Registry: $regPath" -ForegroundColor Green
+                Write-Host "     TargetUtoc        = $utocName"
+                Write-Host "     ShadowUtocPath    = $ntShadowPath"
+                Write-Host "     RedirectAfterOpen = $redirAfter"
                 Pause
             }
             "0" { exit 0 }
