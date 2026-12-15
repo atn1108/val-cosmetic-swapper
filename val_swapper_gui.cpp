@@ -822,8 +822,17 @@ void ApplyQueuedMods() {
                 AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (" + std::to_wstring(cnt) + L" chunks)");
             } else {
                 std::string weaponPrefix = WideToUtf8(q.sourceKeyword); // vd: /AK/
-                std::string dstKw = WideToUtf8(q.targetKeyword);        // vd: /AK/Themes/Champions2023/
-                std::vector<const ScannedAsset*> srcList, dstList;
+                std::string dstKw = WideToUtf8(q.targetKeyword);        // vd: /AK/Themes/AbstractHeroes/
+                std::vector<const ScannedAsset*> srcExact, srcFallback, dstList;
+
+                // Tach ten thu muc skin dich de strip khoi ten file (vd: AbstractHeroes)
+                std::string dstSkinToken;
+                {
+                    std::string tmp = dstKw;
+                    while (!tmp.empty() && tmp.back() == '/') tmp.pop_back();
+                    auto sl = tmp.find_last_of('/');
+                    dstSkinToken = ToLowerAscii((sl != std::string::npos) ? tmp.substr(sl + 1) : tmp);
+                }
 
                 for (const auto& a : g_scannedAssets) {
                     if (a.utocPath != utocPath) continue;
@@ -835,44 +844,104 @@ void ApplyQueuedMods() {
                             pl.find("/standard/") != std::string::npos ||
                             pl.find("/default/") != std::string::npos ||
                             pl.find("_base_") != std::string::npos ||
-                            pl.find("_s0_") != std::string::npos ||
-                            (pl.find("/themes/") == std::string::npos && pl.find("/skins/") == std::string::npos)) {
-                            srcList.push_back(&a);
+                            pl.find("_standard_") != std::string::npos ||
+                            pl.find("_s0_") != std::string::npos) {
+                            srcExact.push_back(&a);
+                        } else if (pl.find("/themes/") == std::string::npos && pl.find("/skins/") == std::string::npos) {
+                            srcFallback.push_back(&a);
                         }
                     }
                 }
+                const auto& srcList = !srcExact.empty() ? srcExact : srcFallback;
+
+                auto normalizeName = [&](const std::string& fn, const std::string& tokenToStrip) -> std::string {
+                    std::string s = ToLowerAscii(fn);
+                    auto eraseAll = [&](const std::string& tok) {
+                        if (tok.size() < 2) return;
+                        size_t p = 0;
+                        while ((p = s.find(tok, p)) != std::string::npos) {
+                            s.erase(p, tok.size());
+                        }
+                    };
+                    eraseAll(tokenToStrip);
+                    eraseAll("standard");
+                    eraseAll("default");
+                    eraseAll("base");
+                    eraseAll("s0");
+                    // Gop nhieu dau '_' lien tiep thanh 1
+                    std::string out;
+                    for (char c : s) {
+                        if (c == '_' && !out.empty() && out.back() == '_') continue;
+                        out.push_back(c);
+                    }
+                    return out;
+                };
 
                 auto classifyRole = [](const std::string& fn) -> std::string {
                     std::string s = ToLowerAscii(fn);
-                    bool is1p = (s.find("1p") != std::string::npos);
-                    bool is3p = (s.find("3p") != std::string::npos);
+                    bool is1p = (s.find("1p") != std::string::npos || s.find("fp_") != std::string::npos || s.find("_fp") != std::string::npos);
+                    bool is3p = (s.find("3p") != std::string::npos || s.find("tp_") != std::string::npos || s.find("_tp") != std::string::npos);
                     std::string view = is1p ? "1p_" : (is3p ? "3p_" : "");
-                    if (s.find("mag") != std::string::npos && (s.find("sk_") != std::string::npos || s.find("mesh") != std::string::npos || s.find("sm_") != std::string::npos)) return view + "mag_mesh";
-                    if (s.find("sk_") != std::string::npos || s.find("skelmesh") != std::string::npos || s.find("_mesh") != std::string::npos) return view + "skel_mesh";
-                    if (s.find("mi_") != std::string::npos || s.find("_mat") != std::string::npos) return view + "mat";
-                    if (s.find("_d.") != std::string::npos || s.find("diffuse") != std::string::npos || s.find("albedo") != std::string::npos || s.find("basecolor") != std::string::npos) return view + "tex_d";
-                    if (s.find("_n.") != std::string::npos || s.find("normal") != std::string::npos) return view + "tex_n";
-                    if (s.find("_m.") != std::string::npos || s.find("mra") != std::string::npos || s.find("orm") != std::string::npos) return view + "tex_m";
+                    if (s.find("primaryasset") != std::string::npos && s.find("chroma") == std::string::npos && s.find("lv") == std::string::npos) return "primary_asset";
+                    if (s.find("mag") != std::string::npos && (s.find("sk") != std::string::npos || s.find("mesh") != std::string::npos || s.find("sm_") != std::string::npos)) return view + "mag_mesh";
+                    if (s.find("skel") != std::string::npos || s.find("sk_") != std::string::npos || s.find("mesh") != std::string::npos) return view + "skel_mesh";
+                    if (s.find("mi_") != std::string::npos || s.find("_mi") != std::string::npos || s.find("mat") != std::string::npos) return view + "mat";
+                    if (s.find("_df") != std::string::npos || s.find("_d.") != std::string::npos || s.find("diffuse") != std::string::npos || s.find("albedo") != std::string::npos) return view + "tex_d";
+                    if (s.find("_nm") != std::string::npos || s.find("_n.") != std::string::npos || s.find("normal") != std::string::npos) return view + "tex_n";
+                    if (s.find("_mra") != std::string::npos || s.find("_m.") != std::string::npos || s.find("orm") != std::string::npos) return view + "tex_m";
                     return "";
                 };
+
+                // Map ten chuan hoa cua dstList de khop chinh xac truoc
+                std::map<std::string, const ScannedAsset*> dstByNorm;
+                for (const auto* da : dstList) {
+                    std::string norm = normalizeName(da->fileName, dstSkinToken);
+                    if (!norm.empty() && !dstByNorm.count(norm)) {
+                        dstByNorm[norm] = da;
+                    }
+                }
 
                 int pairs = 0;
                 std::set<uint32_t> usedDst;
                 for (const auto* sa : srcList) {
-                    std::string sRole = classifyRole(sa->fileName);
-                    for (const auto* da : dstList) {
-                        if (usedDst.count(da->tocIndex)) continue;
-                        if (sa->chunkType != da->chunkType) continue;
-                        std::string dRole = classifyRole(da->fileName);
-                        if (sa->fileName == da->fileName || (!sRole.empty() && sRole == dRole)) {
-                            swapEntries(sa->tocIndex, da->tocIndex);
-                            usedDst.insert(da->tocIndex);
-                            ++pairs;
-                            ++grandTotal;
-                            break;
+                    const ScannedAsset* matched = nullptr;
+                    std::string sNorm = normalizeName(sa->fileName, "");
+                    auto it = dstByNorm.find(sNorm);
+                    if (it != dstByNorm.end() && !usedDst.count(it->second->tocIndex) && it->second->chunkType == sa->chunkType) {
+                        matched = it->second;
+                    } else {
+                        std::string sRole = classifyRole(sa->fileName);
+                        if (!sRole.empty()) {
+                            for (const auto* da : dstList) {
+                                if (usedDst.count(da->tocIndex) || sa->chunkType != da->chunkType) continue;
+                                if (classifyRole(da->fileName) == sRole) {
+                                    matched = da;
+                                    break;
+                                }
+                            }
                         }
                     }
+
+                    if (matched) {
+                        swapEntries(sa->tocIndex, matched->tocIndex);
+                        usedDst.insert(matched->tocIndex);
+                        if (pairs < 5) {
+                            AppendLogUI(L"  [PAIR] " + Utf8ToWide(sa->fileName) + L" <-> " + Utf8ToWide(matched->fileName));
+                        }
+                        ++pairs;
+                        ++grandTotal;
+                    }
                 }
+
+                if (pairs == 0) {
+                    for (size_t i = 0; i < std::min<size_t>(3, srcList.size()); ++i) {
+                        AppendLogUI(L"  [DBG-SRC] " + Utf8ToWide(srcList[i]->fileName));
+                    }
+                    for (size_t i = 0; i < std::min<size_t>(3, dstList.size()); ++i) {
+                        AppendLogUI(L"  [DBG-DST] " + Utf8ToWide(dstList[i]->fileName));
+                    }
+                }
+
                 AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName +
                             L" (src=" + std::to_wstring(srcList.size()) +
                             L", dst=" + std::to_wstring(dstList.size()) +
