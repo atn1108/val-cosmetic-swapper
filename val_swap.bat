@@ -237,14 +237,23 @@ function Parse-DirectoryIndex([string]$utocPath, [string]$aesHex) {
     }
 }
 
-function Swap-UtocByIndices([string]$utocPath, [array]$indexPairs) {
-    $bakPath = "$utocPath.bak"
-    if (-not (Test-Path $bakPath)) {
-        Copy-Item -Path $utocPath -Destination $bakPath -Force
-        Write-Host "[BACKUP] Da tao: $bakPath" -ForegroundColor Cyan
+function Swap-UtocByIndices([string]$utocPath, [array]$indexPairs, [string]$outShadowPath = "") {
+    $workPath = $utocPath
+    if (-not [string]::IsNullOrWhiteSpace($outShadowPath)) {
+        $shadowDir = Split-Path -Parent $outShadowPath
+        if (-not (Test-Path $shadowDir)) { New-Item -ItemType Directory -Path $shadowDir -Force | Out-Null }
+        Copy-Item -Path $utocPath -Destination $outShadowPath -Force
+        $workPath = $outShadowPath
+        Write-Host "[SHADOW] Tao ban shadow (file goc giu nguyen): $workPath" -ForegroundColor Cyan
+    } else {
+        $bakPath = "$utocPath.bak"
+        if (-not (Test-Path $bakPath)) {
+            Copy-Item -Path $utocPath -Destination $bakPath -Force
+            Write-Host "[BACKUP] Da tao: $bakPath" -ForegroundColor Cyan
+        }
     }
 
-    $fs = [System.IO.File]::Open($utocPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite)
+    $fs = [System.IO.File]::Open($workPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite)
     try {
         $br = New-Object System.IO.BinaryReader($fs)
         $bw = New-Object System.IO.BinaryWriter($fs)
@@ -281,7 +290,7 @@ function Swap-UtocByIndices([string]$utocPath, [array]$indexPairs) {
     }
 }
 
-function Swap-UtocByChunkIds([string]$utocPath, [array]$pairs) {
+function Swap-UtocByChunkIds([string]$utocPath, [array]$pairs, [string]$outShadowPath = "") {
     $fs = [System.IO.File]::OpenRead($utocPath)
     try {
         $br = New-Object System.IO.BinaryReader($fs)
@@ -313,7 +322,7 @@ function Swap-UtocByChunkIds([string]$utocPath, [array]$pairs) {
         }
     }
     if ($idxPairs.Count -gt 0) {
-        Swap-UtocByIndices $utocPath $idxPairs.ToArray()
+        Swap-UtocByIndices $utocPath $idxPairs.ToArray() $outShadowPath
     } else {
         Write-Host "[WARN] Khong tim thay cap ChunkId nao khop." -ForegroundColor Yellow
     }
@@ -366,6 +375,7 @@ while ($true) {
     Write-Host "[4] Swap hang loat tu file swap_preset.json"
     Write-Host "[5] Khoi phuc toan bo .utoc goc tu .bak"
     Write-Host "[6] Cai dat duong dan Paks & AES Key"
+    Write-Host "[7] Xuat Shadow .utoc + shadow_config.ini (Khong sua file goc tren dia)"
     Write-Host "[0] Thoat"
     $choice = Read-Host "Chon chuc nang"
 
@@ -451,6 +461,23 @@ while ($true) {
                 if (-not [string]::IsNullOrWhiteSpace($newAes)) { $cfg.aesKey = $newAes.Trim() }
                 Save-Config $cfg
                 Write-Host "[OK] Da luu cau hinh vao $configPath" -ForegroundColor Green
+                Pause
+            }
+            "7" {
+                $presetPath = Join-Path $scriptDir "swap_preset.json"
+                if (-not (Test-Path $presetPath)) {
+                    $presetPath = (Read-Host "Nhap duong dan file preset JSON").Trim('"')
+                }
+                $json = Get-Content $presetPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $utocPath = if ($json.utoc) { Join-Path $cfg.paksDir $json.utoc } else { Pick-UtocFile $cfg.paksDir }
+                $utocName = Split-Path -Leaf $utocPath
+                $shadowOut = Join-Path (Join-Path $scriptDir "shadow_paks") ($utocName + ".swapped")
+                Swap-UtocByChunkIds $utocPath $json.pairs $shadowOut
+
+                $iniContent = "[Shadow]`r`nTargetUtoc=$utocName`r`nShadowUtocPath=$shadowOut`r`nRedirectAfterOpen=1`r`n"
+                $iniPath = Join-Path $scriptDir "shadow_config.ini"
+                [System.IO.File]::WriteAllText($iniPath, $iniContent, [System.Text.Encoding]::ASCII)
+                Write-Host "[OK] Da ghi $iniPath de dung voi libshadow_utoc_hook.dll" -ForegroundColor Green
                 Pause
             }
             "0" { exit 0 }
