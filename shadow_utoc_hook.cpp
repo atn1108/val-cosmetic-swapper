@@ -98,6 +98,7 @@ bool ParseUtocLayout(const std::vector<uint8_t>& buf, UtocLayout& out) {
     uint32_t compMethodCount = readU32(0x24);
     uint32_t compMethodLen = readU32(0x28);
     uint32_t dirIndexSize = readU32(0x30);
+    uint8_t containerFlags = buf[0x50];
     uint32_t perfectHashSeedsCount = readU32(0x54);
     uint32_t withoutPerfectHashCount = readU32(0x60);
 
@@ -114,6 +115,15 @@ bool ParseUtocLayout(const std::vector<uint8_t>& buf, UtocLayout& out) {
     }
     off += static_cast<uint64_t>(compBlockCount) * compBlockSize;
     off += static_cast<uint64_t>(compMethodCount) * compMethodLen;
+    if ((containerFlags & 0x04) != 0 && off + 4 <= buf.size()) {
+        int32_t hashSize = 0;
+        std::memcpy(&hashSize, buf.data() + off, 4);
+        off += 4;
+        if (hashSize > 0 && hashSize <= 4096) {
+            off += static_cast<uint64_t>(hashSize) * 2;
+        }
+        off += static_cast<uint64_t>(compBlockCount) * 20;
+    }
     off += dirIndexSize;
 
     out.chunkMetasStart = off;

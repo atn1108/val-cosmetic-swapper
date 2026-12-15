@@ -97,6 +97,7 @@ static BOOLEAN ParseUtocLayout(_In_reads_bytes_(Size) const UCHAR* Buf, _In_ SIZ
     ULONG compMethodCount = *(const ULONG*)(Buf + 0x24);
     ULONG compMethodLen = *(const ULONG*)(Buf + 0x28);
     ULONG dirIndexSize = *(const ULONG*)(Buf + 0x30);
+    UCHAR containerFlags = Buf[0x50];
     ULONG perfectHashSeedsCount = *(const ULONG*)(Buf + 0x54);
     ULONG withoutPerfectHashCount = *(const ULONG*)(Buf + 0x60);
 
@@ -113,6 +114,14 @@ static BOOLEAN ParseUtocLayout(_In_reads_bytes_(Size) const UCHAR* Buf, _In_ SIZ
     }
     off += (ULONGLONG)compBlockCount * (ULONGLONG)compBlockSize;
     off += (ULONGLONG)compMethodCount * (ULONGLONG)compMethodLen;
+    if ((containerFlags & 0x04) != 0 && off + 4 <= Size) {
+        LONG hashSize = *(const LONG*)(Buf + off);
+        off += 4;
+        if (hashSize > 0 && hashSize <= 4096) {
+            off += (ULONGLONG)hashSize * 2ULL;
+        }
+        off += (ULONGLONG)compBlockCount * 20ULL;
+    }
     off += (ULONGLONG)dirIndexSize;
 
     Out->ChunkMetasStart = off;

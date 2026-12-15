@@ -608,6 +608,7 @@ void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
 
             struct SkinAccum {
                 std::string folderOrig;
+                std::string matchedPrefix;
                 std::wstring utocFile;
                 size_t count = 0;
             };
@@ -624,20 +625,23 @@ void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
 
                 std::string subFolder = a.path.substr(subStart, slashPos - subStart);
                 std::string subLower = ToLowerAscii(subFolder);
+                size_t endPos = slashPos;
                 if (subLower == "themes" || subLower == "skins") {
                     size_t nextStart = slashPos + 1;
                     auto nextSlash = a.path.find('/', nextStart);
                     if (nextSlash != std::string::npos) {
                         subFolder = a.path.substr(nextStart, nextSlash - nextStart);
                         subLower = ToLowerAscii(subFolder);
-                        subStart = nextStart;
+                        endPos = nextSlash;
                     }
                 }
-                if (subFolder.empty() || subLower == defaultLower || subLower == "shared" || subLower == "common" || subLower == "audio" || subLower == "vfx") continue;
+                if (subFolder.empty() || subLower == defaultLower || subLower == "standard" ||
+                    subLower == "shared" || subLower == "common" || subLower == "audio" || subLower == "vfx") continue;
 
                 auto& acc = foundSkins[subLower];
                 if (acc.count == 0) {
                     acc.folderOrig = subFolder;
+                    acc.matchedPrefix = a.path.substr(pos, endPos - pos + 1);
                     acc.utocFile = a.utocPath;
                 }
                 acc.count++;
@@ -647,7 +651,7 @@ void StartBackgroundScan(std::wstring paksDir, std::wstring aesHex) {
                 w.skins.clear();
                 for (const auto& [k, acc] : foundSkins) {
                     SkinOption opt;
-                    opt.folderKeyword = w.basePathPrefix + Utf8ToWide(acc.folderOrig) + L"/";
+                    opt.folderKeyword = Utf8ToWide(acc.matchedPrefix);
                     opt.displayName = Utf8ToWide(acc.folderOrig) + L" (" + std::to_wstring(acc.count) + L" assets)";
                     opt.utocFile = acc.utocFile;
                     opt.assetCount = acc.count;
@@ -817,29 +821,62 @@ void ApplyQueuedMods() {
                 }
                 AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (" + std::to_wstring(cnt) + L" chunks)");
             } else {
-                std::string srcKw = WideToUtf8(q.sourceKeyword);
-                std::string dstKw = WideToUtf8(q.targetKeyword);
+                std::string weaponPrefix = WideToUtf8(q.sourceKeyword); // vd: /AK/
+                std::string dstKw = WideToUtf8(q.targetKeyword);        // vd: /AK/Themes/Champions2023/
                 std::vector<const ScannedAsset*> srcList, dstList;
+
                 for (const auto& a : g_scannedAssets) {
                     if (a.utocPath != utocPath) continue;
-                    if (ContainsInsensitive(a.path, srcKw)) srcList.push_back(&a);
-                    if (ContainsInsensitive(a.path, dstKw)) dstList.push_back(&a);
+                    if (ContainsInsensitive(a.path, dstKw)) {
+                        dstList.push_back(&a);
+                    } else if (ContainsInsensitive(a.path, weaponPrefix)) {
+                        std::string pl = ToLowerAscii(a.path);
+                        if (pl.find("/base/") != std::string::npos ||
+                            pl.find("/standard/") != std::string::npos ||
+                            pl.find("/default/") != std::string::npos ||
+                            pl.find("_base_") != std::string::npos ||
+                            pl.find("_s0_") != std::string::npos ||
+                            (pl.find("/themes/") == std::string::npos && pl.find("/skins/") == std::string::npos)) {
+                            srcList.push_back(&a);
+                        }
+                    }
                 }
+
+                auto classifyRole = [](const std::string& fn) -> std::string {
+                    std::string s = ToLowerAscii(fn);
+                    bool is1p = (s.find("1p") != std::string::npos);
+                    bool is3p = (s.find("3p") != std::string::npos);
+                    std::string view = is1p ? "1p_" : (is3p ? "3p_" : "");
+                    if (s.find("mag") != std::string::npos && (s.find("sk_") != std::string::npos || s.find("mesh") != std::string::npos || s.find("sm_") != std::string::npos)) return view + "mag_mesh";
+                    if (s.find("sk_") != std::string::npos || s.find("skelmesh") != std::string::npos || s.find("_mesh") != std::string::npos) return view + "skel_mesh";
+                    if (s.find("mi_") != std::string::npos || s.find("_mat") != std::string::npos) return view + "mat";
+                    if (s.find("_d.") != std::string::npos || s.find("diffuse") != std::string::npos || s.find("albedo") != std::string::npos || s.find("basecolor") != std::string::npos) return view + "tex_d";
+                    if (s.find("_n.") != std::string::npos || s.find("normal") != std::string::npos) return view + "tex_n";
+                    if (s.find("_m.") != std::string::npos || s.find("mra") != std::string::npos || s.find("orm") != std::string::npos) return view + "tex_m";
+                    return "";
+                };
+
                 int pairs = 0;
+                std::set<uint32_t> usedDst;
                 for (const auto* sa : srcList) {
+                    std::string sRole = classifyRole(sa->fileName);
                     for (const auto* da : dstList) {
-                        if (sa->chunkType == da->chunkType && (sa->fileName == da->fileName ||
-                            (sa->fileName.find("Mesh") != std::string::npos && da->fileName.find("Mesh") != std::string::npos) ||
-                            (sa->fileName.find("MI") != std::string::npos && da->fileName.find("MI") != std::string::npos) ||
-                            (sa->fileName.find("Tex") != std::string::npos && da->fileName.find("Tex") != std::string::npos))) {
+                        if (usedDst.count(da->tocIndex)) continue;
+                        if (sa->chunkType != da->chunkType) continue;
+                        std::string dRole = classifyRole(da->fileName);
+                        if (sa->fileName == da->fileName || (!sRole.empty() && sRole == dRole)) {
                             swapEntries(sa->tocIndex, da->tocIndex);
+                            usedDst.insert(da->tocIndex);
                             ++pairs;
                             ++grandTotal;
                             break;
                         }
                     }
                 }
-                AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName + L" (auto-paired " + std::to_wstring(pairs) + L" chunks)");
+                AppendLogUI(L"[MOD] " + q.weaponName + L" -> " + q.skinName +
+                            L" (src=" + std::to_wstring(srcList.size()) +
+                            L", dst=" + std::to_wstring(dstList.size()) +
+                            L", paired=" + std::to_wstring(pairs) + L" chunks)");
             }
         }
 
@@ -1027,7 +1064,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            std::wstring srcKw = weapon.basePathPrefix + weapon.defaultSubfolder + L"/";
+            std::wstring srcKw = weapon.basePathPrefix;
             bool replaced = false;
             for (auto& q : g_queue) {
                 if (q.weaponName == weapon.name) {
