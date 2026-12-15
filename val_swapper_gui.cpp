@@ -823,7 +823,11 @@ void ApplyQueuedMods() {
             } else {
                 std::string weaponPrefix = WideToUtf8(q.sourceKeyword); // vd: /AK/
                 std::string dstKw = WideToUtf8(q.targetKeyword);        // vd: /AK/Themes/AbstractHeroes/
-                std::vector<const ScannedAsset*> srcExact, srcFallback, dstList;
+                std::vector<const ScannedAsset*> srcExact, srcOtherUtoc, dstList;
+
+                // Tach ma vu khi (vd: "ak", "carbine", "melee")
+                std::string weaponCode = ToLowerAscii(weaponPrefix);
+                weaponCode.erase(std::remove(weaponCode.begin(), weaponCode.end(), '/'), weaponCode.end());
 
                 // Tach ten thu muc skin dich de strip khoi ten file (vd: AbstractHeroes)
                 std::string dstSkinToken;
@@ -834,35 +838,50 @@ void ApplyQueuedMods() {
                     dstSkinToken = ToLowerAscii((sl != std::string::npos) ? tmp.substr(sl + 1) : tmp);
                 }
 
-                std::string weaponPrefixLower = ToLowerAscii(weaponPrefix);
-                std::string baseDir1 = weaponPrefixLower + "base/";
-                std::string baseDir2 = weaponPrefixLower + "standard/";
-                std::string baseDir3 = weaponPrefixLower + "default/";
-                std::string baseDir4 = weaponPrefixLower + "themes/base/";
-                std::string baseDir5 = weaponPrefixLower + "themes/standard/";
+                auto isBaseWeaponAsset = [&](const ScannedAsset& a) -> bool {
+                    std::string pl = ToLowerAscii(a.path);
+                    std::string fl = ToLowerAscii(a.fileName);
+                    if (pl.find("/" + weaponCode + "/") == std::string::npos) return false;
+                    // Khop truc tiep thu muc /Base/, /Standard/, /S0/, /Core/ hoac ten file bat dau bang <code_>Standard / Base / S0
+                    if (pl.find("/" + weaponCode + "/base/") != std::string::npos ||
+                        pl.find("/" + weaponCode + "/standard/") != std::string::npos ||
+                        pl.find("/" + weaponCode + "/s0/") != std::string::npos ||
+                        pl.find("/" + weaponCode + "/core/") != std::string::npos ||
+                        fl.rfind(weaponCode + "_base_", 0) == 0 ||
+                        fl.rfind(weaponCode + "_standard_", 0) == 0 ||
+                        fl.rfind(weaponCode + "_s0_", 0) == 0 ||
+                        fl.rfind("gn_" + weaponCode + "_s0_", 0) == 0 ||
+                        fl.rfind("gn_" + weaponCode + "_base_", 0) == 0 ||
+                        fl.rfind("gn_" + weaponCode + "_standard_", 0) == 0 ||
+                        fl.rfind("fp_" + weaponCode + "_s0_", 0) == 0 ||
+                        fl.rfind("tp_" + weaponCode + "_s0_", 0) == 0) {
+                        return true;
+                    }
+                    return false;
+                };
 
                 for (const auto& a : g_scannedAssets) {
-                    if (a.utocPath != utocPath) continue;
-                    if (ContainsInsensitive(a.path, dstKw)) {
+                    if (a.utocPath == utocPath && ContainsInsensitive(a.path, dstKw)) {
                         dstList.push_back(&a);
-                    } else if (ContainsInsensitive(a.path, weaponPrefix)) {
-                        std::string pl = ToLowerAscii(a.path);
-                        if (pl.find(baseDir1) != std::string::npos ||
-                            pl.find(baseDir2) != std::string::npos ||
-                            pl.find(baseDir3) != std::string::npos ||
-                            pl.find(baseDir4) != std::string::npos ||
-                            pl.find(baseDir5) != std::string::npos) {
+                    } else if (isBaseWeaponAsset(a)) {
+                        if (a.utocPath == utocPath) {
                             srcExact.push_back(&a);
-                        } else if (pl.find("/themes/") == std::string::npos && pl.find("/skins/") == std::string::npos) {
-                            // Chi lay file nam truc tiep duoi weaponPrefix (khong nam trong thu muc skin khac)
-                            auto pos = pl.find(weaponPrefixLower);
-                            if (pos != std::string::npos && pl.find('/', pos + weaponPrefixLower.size()) == std::string::npos) {
-                                srcFallback.push_back(&a);
-                            }
+                        } else {
+                            srcOtherUtoc.push_back(&a);
                         }
                     }
                 }
-                const auto& srcList = !srcExact.empty() ? srcExact : srcFallback;
+
+                if (srcExact.empty() && !srcOtherUtoc.empty()) {
+                    AppendLogUI(L"[WARN] Skin goc cua " + q.weaponName + L" nam o file .utoc khac (" +
+                                fs::path(srcOtherUtoc[0]->utocPath).filename().wstring() +
+                                L"), trong khi skin dich nam o " + fs::path(utocPath).filename().wstring());
+                    for (size_t i = 0; i < std::min<size_t>(3, srcOtherUtoc.size()); ++i) {
+                        AppendLogUI(L"  [BASE-OTHER] " + fs::path(srcOtherUtoc[i]->utocPath).filename().wstring() +
+                                    L" :: " + Utf8ToWide(srcOtherUtoc[i]->path));
+                    }
+                }
+                const auto& srcList = srcExact;
 
                 auto normalizeName = [&](const std::string& fn, const std::string& tokenToStrip) -> std::string {
                     std::string s = ToLowerAscii(fn);
