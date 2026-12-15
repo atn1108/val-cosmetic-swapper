@@ -225,7 +225,7 @@ std::wstring AutoDetectPaksDir() {
                 auto first = val.find_first_not_of(" \t");
                 if (first != std::string::npos) val = val.substr(first);
                 fs::path p = fs::path(Utf8ToWide(val)) / L"ShooterGame" / L"Content" / L"Paks";
-                if (fs::exists(p)) return p.wstring();
+                if (fs::exists(p)) return p.make_preferred().wstring();
             }
         }
     }
@@ -845,6 +845,13 @@ void ApplyQueuedMods() {
                         while ((p = s.find(tok, p)) != std::string::npos) s.erase(p, tok.size());
                     };
                     eraseAll(tokenToStrip);
+                    eraseAll("assaultrifle_");
+                    eraseAll("sniperrifle_");
+                    eraseAll("submachinegun_");
+                    eraseAll("shotgun_");
+                    eraseAll("pistol_");
+                    eraseAll("heavymachinegun_");
+                    eraseAll("lightmachinegun_");
                     eraseAll("standard");
                     eraseAll("default");
                     eraseAll("base");
@@ -854,6 +861,7 @@ void ApplyQueuedMods() {
                         if (c == '_' && !out.empty() && out.back() == '_') continue;
                         out.push_back(c);
                     }
+                    if (!out.empty() && out.front() == '_') out.erase(out.begin());
                     return out;
                 };
 
@@ -1002,6 +1010,183 @@ void ApplyQueuedMods() {
             RegSetValueExW(hKey, L"RedirectAfterOpen", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&redir), sizeof(redir));
             RegCloseKey(hKey);
             AppendLogUI(L"[REG] Da cap nhat Registry cho ShadowUtocFilter.sys (" + bestUtocName + L").");
+        }
+    }
+
+    // Neu Same-UTOC khong ghep duoc (do skin mac dinh o pakchunk0/1, skin dich o pakchunk10) -> Cross-UTOC ChunkId Swap
+    if (grandTotal == 0) {
+        struct CrossPatch {
+            uint32_t tocIndex;
+            uint8_t newChunkIdBytes[12];
+            std::string logLine;
+        };
+        std::map<std::wstring, std::vector<CrossPatch>> patchesByUtoc;
+
+        {
+            std::lock_guard<std::mutex> lk(g_dataMutex);
+            for (const auto& q : g_queue) {
+                if (q.manualSrcId != 0 && q.manualDstId != 0) continue;
+
+                std::string weaponPrefix = WideToUtf8(q.sourceKeyword);
+                std::string weaponCode = ToLowerAscii(weaponPrefix);
+                weaponCode.erase(std::remove(weaponCode.begin(), weaponCode.end(), '/'), weaponCode.end());
+                std::string dstKw = WideToUtf8(q.targetKeyword);
+
+                std::string dstSkinToken;
+                {
+                    std::string tmp = dstKw;
+                    while (!tmp.empty() && tmp.back() == '/') tmp.pop_back();
+                    auto sl = tmp.find_last_of('/');
+                    dstSkinToken = ToLowerAscii((sl != std::string::npos) ? tmp.substr(sl + 1) : tmp);
+                }
+
+                std::string baseDir1 = "/" + weaponCode + "/base/";
+                std::string baseDir2 = "/" + weaponCode + "/standard/";
+                std::string baseDir3 = "/" + weaponCode + "/s0/";
+
+                std::vector<const ScannedAsset*> srcAll, dstAll;
+                for (const auto& a : g_scannedAssets) {
+                    if (_wcsicmp(fs::path(a.utocPath).extension().c_str(), L".utoc") != 0) continue;
+                    std::string pl = ToLowerAscii(a.path);
+                    if (ContainsInsensitive(a.path, dstKw)) {
+                        dstAll.push_back(&a);
+                    } else if (pl.find(baseDir1) != std::string::npos ||
+                               pl.find(baseDir2) != std::string::npos ||
+                               pl.find(baseDir3) != std::string::npos) {
+                        srcAll.push_back(&a);
+                    }
+                }
+
+                auto normCross = [&](const std::string& fn, const std::string& stripTok) -> std::string {
+                    std::string s = ToLowerAscii(fn);
+                    auto eraseAll = [&](const std::string& tok) {
+                        if (tok.size() < 2) return;
+                        size_t p = 0;
+                        while ((p = s.find(tok, p)) != std::string::npos) s.erase(p, tok.size());
+                    };
+                    eraseAll(stripTok);
+                    eraseAll("assaultrifle_");
+                    eraseAll("sniperrifle_");
+                    eraseAll("submachinegun_");
+                    eraseAll("shotgun_");
+                    eraseAll("pistol_");
+                    eraseAll("heavymachinegun_");
+                    eraseAll("lightmachinegun_");
+                    eraseAll("standard");
+                    eraseAll("default");
+                    eraseAll("base");
+                    eraseAll("s0");
+                    std::string out;
+                    for (char c : s) {
+                        if (c == '_' && !out.empty() && out.back() == '_') continue;
+                        out.push_back(c);
+                    }
+                    if (!out.empty() && out.front() == '_') out.erase(out.begin());
+                    return out;
+                };
+
+                std::map<std::string, const ScannedAsset*> dstByNorm;
+                for (const auto* da : dstAll) {
+                    std::string n = normCross(da->fileName, dstSkinToken);
+                    if (!n.empty() && !dstByNorm.count(n)) dstByNorm[n] = da;
+                }
+
+                std::set<std::pair<std::wstring, uint32_t>> usedDst;
+                int crossPairs = 0;
+                for (const auto* sa : srcAll) {
+                    std::string sn = normCross(sa->fileName, "");
+                    auto it = dstByNorm.find(sn);
+                    if (it == dstByNorm.end()) continue;
+                    const ScannedAsset* da = it->second;
+                    if (sa->chunkType != da->chunkType) continue;
+                    if (usedDst.count({ da->utocPath, da->tocIndex })) continue;
+                    usedDst.insert({ da->utocPath, da->tocIndex });
+
+                    CrossPatch pSrc{}, pDst{};
+                    pSrc.tocIndex = sa->tocIndex;
+                    std::memcpy(pSrc.newChunkIdBytes, &da->chunkId, 8);
+                    pSrc.newChunkIdBytes[11] = da->chunkType;
+                    pSrc.logLine = sa->fileName + " (" + WideToUtf8(fs::path(sa->utocPath).filename().wstring()) + ") <-> " +
+                                   da->fileName + " (" + WideToUtf8(fs::path(da->utocPath).filename().wstring()) + ")";
+
+                    pDst.tocIndex = da->tocIndex;
+                    std::memcpy(pDst.newChunkIdBytes, &sa->chunkId, 8);
+                    pDst.newChunkIdBytes[11] = sa->chunkType;
+
+                    patchesByUtoc[sa->utocPath].push_back(pSrc);
+                    patchesByUtoc[da->utocPath].push_back(pDst);
+                    ++crossPairs;
+                }
+
+                if (crossPairs > 0) {
+                    AppendLogUI(L"[CROSS-MOD] " + q.weaponName + L" -> " + q.skinName +
+                                L" (cross-utoc paired=" + std::to_wstring(crossPairs) + L" chunks)");
+                }
+            }
+        }
+
+        // Ap dung Cross-UTOC ChunkId Swap + them overflow index vao ChunkIndicesWithoutPerfectHash
+        for (const auto& [utocPath, plist] : patchesByUtoc) {
+            std::wstring workUtoc = utocPath;
+            if (shadowMode) {
+                fs::path shadowDir = fs::current_path() / L"shadow_paks";
+                fs::create_directories(shadowDir);
+                workUtoc = (shadowDir / (fs::path(utocPath).filename().wstring() + L".swapped")).wstring();
+                fs::copy_file(utocPath, workUtoc, fs::copy_options::overwrite_existing);
+                AppendLogUI(L"[SHADOW-CROSS] " + workUtoc);
+            } else {
+                std::wstring bakPath = utocPath + L".bak";
+                if (!fs::exists(bakPath)) {
+                    fs::copy_file(utocPath, bakPath);
+                    AppendLogUI(L"[BACKUP] " + bakPath);
+                }
+            }
+
+            std::ifstream ifs{fs::path(workUtoc), std::ios::binary | std::ios::ate};
+            if (!ifs.is_open()) continue;
+            size_t sz = static_cast<size_t>(ifs.tellg());
+            ifs.seekg(0);
+            std::vector<uint8_t> buf(sz);
+            ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+            ifs.close();
+
+            UtocHeaderInfo hdr{};
+            if (!ParseUtocHeaderFromBytes(buf, hdr)) continue;
+
+            std::vector<int32_t> overflowToAdd;
+            int shown = 0;
+            for (const auto& cp : plist) {
+                if (cp.tocIndex >= hdr.entryCount) continue;
+                size_t cidPos = hdr.chunkIdsOffset + static_cast<size_t>(cp.tocIndex) * 12;
+                // Giu nguyen ChunkIndex (bytes 8..9) va Padding (byte 10), thay 8-byte ChunkId + 1-byte ChunkType
+                std::memcpy(buf.data() + cidPos, cp.newChunkIdBytes, 8);
+                buf[cidPos + 11] = cp.newChunkIdBytes[11];
+                overflowToAdd.push_back(static_cast<int32_t>(cp.tocIndex));
+                if (!cp.logLine.empty() && shown < 5) {
+                    AppendLogUI(L"  [CROSS-PAIR] " + Utf8ToWide(cp.logLine));
+                    ++shown;
+                }
+                ++grandTotal;
+            }
+
+            // Neu Version >= 3 (PerfectHash), chen cac tocIndex vua doi ChunkId vao cuoi mang ChunkIndicesWithoutPerfectHash
+            if (hdr.version >= 3 && !overflowToAdd.empty()) {
+                uint64_t overflowEnd = hdr.offsetLengthsOffset + static_cast<uint64_t>(hdr.entryCount) * 10 +
+                                       static_cast<uint64_t>(hdr.perfectHashSeedsCount) * 4 +
+                                       static_cast<uint64_t>(hdr.withoutPerfectHashCount) * 4;
+                if (overflowEnd <= buf.size()) {
+                    std::vector<uint8_t> insertBytes(overflowToAdd.size() * 4);
+                    std::memcpy(insertBytes.data(), overflowToAdd.data(), insertBytes.size());
+                    buf.insert(buf.begin() + static_cast<ptrdiff_t>(overflowEnd), insertBytes.begin(), insertBytes.end());
+
+                    uint32_t newOverflowCount = hdr.withoutPerfectHashCount + static_cast<uint32_t>(overflowToAdd.size());
+                    std::memcpy(buf.data() + 0x60, &newOverflowCount, 4);
+                }
+            }
+
+            std::ofstream ofs{fs::path(workUtoc), std::ios::binary | std::ios::trunc};
+            ofs.write(reinterpret_cast<const char*>(buf.data()), buf.size());
+            ofs.close();
         }
     }
 
