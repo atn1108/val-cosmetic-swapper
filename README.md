@@ -1,35 +1,50 @@
-# VAL Cosmetic Asset Swapper (Local IoStore & Shadow Hook)
+# VAL Cosmetic Asset Swapper (GUI + CLI + Shadow Hook + Minifilter)
 
-Bộ công cụ hoán đổi tài nguyên cosmetic (`.utoc` IoStore) cho Unreal Engine 4/5 trên Windows, gồm script tương tác `val_swap.bat` (không cần cài Python) và module C++20 `shadow_utoc_hook.cpp` hỗ trợ chuyển hướng đọc trên RAM mà không sửa file gốc trên ổ cứng.
+Bộ công cụ hoán đổi tài nguyên cosmetic (`.utoc` IoStore) cho Unreal Engine 4/5 trên Windows, gồm giao diện đồ họa `val_swapper_gui.exe`, script dòng lệnh `val_swap.bat`, user-mode hook `shadow_utoc_hook.cpp` và kernel minifilter `driver/shadow_minifilter.c`.
 
-## Thành phần
+## Thành phần trong Repository
 
-- `val_swap.bat`: Công cụ dòng lệnh/menu chính (Batch + PowerShell nhúng), hỗ trợ giải mã `DirectoryIndex` (AES-256-ECB), tìm kiếm `ChunkId`, tự ghép cặp skin, swap hàng loạt theo JSON, sao lưu/khôi phục `.utoc.bak` và xuất shadow `.utoc`.
-- `shadow_utoc_hook.cpp`: DLL hook x64 (`NtCreateFile`, `NtReadFile`, `NtClose`) giữ nguyên file `.utoc` gốc trên đĩa và chỉ ghi đè vùng `ChunkOffsetLengths` / `ChunkMetas` trên buffer bộ nhớ sau khi vượt qua pha mở file kiểm tra ban đầu.
-- `CMakeLists.txt`: Cấu hình build cho `shadow_utoc_hook`.
+- `val_swapper_gui.exe` / `val_swapper_gui.cpp`: Ứng dụng giao diện Win32 native chọn vũ khí, chọn skin, hỗ trợ Direct Swap và Shadow Mode.
+- `val_swap.bat`: Script tương tác (Batch + PowerShell nhúng), hỗ trợ quét `DirectoryIndex` (AES-256-ECB), swap theo tên/ChunkId/JSON, khôi phục `.bak` và cấu hình Registry cho Minifilter.
+- `shadow_utoc_hook.cpp`: DLL hook x64 user-mode (`NtCreateFile`, `NtReadFile`, `NtClose`) giữ nguyên file `.utoc` gốc trên đĩa.
+- `driver/shadow_minifilter.c` & `driver/shadow_minifilter.inf`: Kernel Minifilter Driver (`FltMgr` / `IRP_MJ_READ`) chuyển hướng đọc vùng `OffsetLengths` và `ChunkMetas` ở tầng kernel.
+- `CMakeLists.txt`: Cấu hình biên dịch cho `val_swapper_gui.exe` và `libshadow_utoc_hook.dll`.
 
-## Yêu cầu
+---
 
-- Windows 10 / 11 (x64), PowerShell tích hợp sẵn.
-- Nếu tự biên dịch `libshadow_utoc_hook.dll`: CMake >= 3.20 và MSVC hoặc MinGW-w64 (GCC C++20).
+## 1. Cách dùng `val_swapper_gui.exe` (Giao diện đồ họa)
 
-## Hướng dẫn sử dụng `val_swap.bat`
+1. Tải hoặc mở trực tiếp `val_swapper_gui.exe` (nên chạy **Run as Administrator** nếu game nằm trong ổ hệ thống hoặc khi cần ghi Registry cho Minifilter).
+2. **Cấu hình thư mục Paks**:
+   - Ứng dụng tự động dò từ `C:\ProgramData\Riot Games\Metadata\valorant.live\valorant.live.product_settings.yaml` hoặc các ổ `C:` - `G:`.
+   - Nếu chưa tự nhận, bấm **`Browse...`** và trỏ vào thư mục `...\ShooterGame\Content\Paks`.
+3. **Quét `.utoc` (tùy chọn khi muốn Auto-Pair theo tên)**:
+   - Nhập `AES Key` (64 ký tự hex) vào ô **AES Key (Hex)** rồi bấm **`Scan .utoc`**.
+   - Nếu không có AES Key, bỏ qua bước này và dùng ô `Source ID` / `Target ID` (ChunkId dạng hex `0x...`).
+4. **Chọn chế độ Apply**:
+   - **`Direct .utoc Swap (Auto .bak)`**: Sửa trực tiếp file `.utoc` trong thư mục `Paks` (tự động sao lưu `*.utoc.bak` trước khi ghi).
+   - **`Shadow Mode (Zero Disk Tamper)`**: Không sửa file `.utoc` gốc trên đĩa; xuất bản đã swap ra `shadow_paks\<ten_file>.utoc.swapped`, tự sinh `shadow_config.ini` và tự cập nhật Registry `HKLM\SYSTEM\CurrentControlSet\Services\ShadowUtocFilter\Parameters` (nếu chạy bằng quyền Admin).
+5. **Chọn vũ khí & skin**:
+   - Chọn vũ khí ở cột **`1. Chon Vu Khi`** (`Vandal`, `Phantom`, `Operator`, `Sheriff`, `Ghost`, `Spectre`, `Melee / Knife`).
+   - Chọn skin ở cột **`2. Chon Skin`** (hoặc điền tay `Source ID` và `Target ID` ở cột bên phải).
+   - Bấm **`Them / Dat Skin >>`** để đưa vào bảng **`3. Danh sach Mod se Apply`**. Có thể lặp lại cho nhiều vũ khí khác nhau.
+6. **Áp dụng & Khôi phục**:
+   - Bấm **`APPLY MODS`** để thực thi toàn bộ danh sách đã chọn và theo dõi kết quả ở khung log phía dưới.
+   - Bấm **`RESTORE ORIGINAL (.bak)`** để khôi phục nguyên bản mọi file `.utoc` từ bản sao lưu `.bak`.
 
-### Bước 1: Khởi chạy và kiểm tra đường dẫn game
-1. Bấm đúp chạy `val_swap.bat` (nên chọn **Run as Administrator** nếu game cài trong ổ hệ thống).
-2. Công cụ tự đọc `C:\ProgramData\Riot Games\Metadata\valorant.live\valorant.live.product_settings.yaml` hoặc quét các ổ `C:` - `G:` để điền sẵn `Paks Dir`.
-3. Nếu dòng `Paks Dir` hiện `[CHUA CAU HINH]` hoặc sai thư mục, chọn `[6]` để nhập lại đường dẫn tới `ShooterGame\Content\Paks` và nhập `AES Key` (64 ký tự hex) nếu cần tìm asset theo tên. Cấu hình được lưu vào `val_swap_config.json`.
+---
 
-### Bước 2: Tìm `ChunkId` của Skin
-- Chọn `[1]` -> chọn file `.utoc` cần đọc -> nhập từ khóa (ví dụ `Vandal`, `Prime`, `Reaver`, `Knife`).
-- Kết quả hiển thị dạng `[Type] ChunkId -> Path`. Có thể chọn `y` để xuất toàn bộ ra `asset_search_result.csv`.
+## 2. Cách dùng `val_swap.bat` (Menu dòng lệnh)
 
-### Bước 3: Thực hiện Swap
-Có 3 cách:
-
-1. **Auto-Swap theo tên (`[2]`)**: Nhập từ khóa thư mục skin gốc (ví dụ `Guns/Rifles/AK/Default`) và skin đích (ví dụ `Guns/Rifles/AK/Prime`). Script tự đối chiếu tên file/hậu tố (`Mesh`, `MI`, `Diffuse`, `Normal`, `Anim`...) để ghép cặp và swap.
-2. **Swap thủ công (`[3]`)**: Nhập trực tiếp `Source ChunkId` và `Target ChunkId` (dạng hex `0x...`).
-3. **Swap hàng loạt bằng JSON (`[4]`)**: Tạo file `swap_preset.json` cùng thư mục với `val_swap.bat` theo mẫu dưới rồi chọn `[4]`.
+Bấm đúp chạy `val_swap.bat`:
+- `[1]` Quét & tìm Asset / `ChunkId` theo từ khóa (hỗ trợ xuất CSV).
+- `[2]` Auto-Swap theo tên thư mục Skin gốc và Skin đích.
+- `[3]` Swap thủ công 1 cặp `Source ChunkId <-> Target ChunkId`.
+- `[4]` Swap hàng loạt từ file `swap_preset.json` đặt cùng thư mục.
+- `[5]` Khôi phục toàn bộ `.utoc` gốc từ `.bak`.
+- `[6]` Cài đặt / lưu đường dẫn `Paks` và `AES Key` vào `val_swap_config.json`.
+- `[7]` Xuất bản Shadow `.utoc.swapped` + `shadow_config.ini` (không sửa file gốc).
+- `[8]` Ghi đường dẫn `\??\...` vào Registry cho Kernel Minifilter `ShadowUtocFilter`.
 
 Mẫu `swap_preset.json`:
 ```json
@@ -52,25 +67,37 @@ Mẫu `swap_preset.json`:
 }
 ```
 
-### Bước 4: Khôi phục file gốc
-- Mỗi lần swap trực tiếp (`[2]`, `[3]`, `[4]`), tool tự sao lưu file gốc thành `*.utoc.bak`.
-- Chọn `[5]` để khôi phục toàn bộ file `.utoc` về nguyên trạng ban đầu.
+---
 
-## Hướng dẫn chế độ Zero-Disk-Tamper (`[7]` + Shadow DLL)
+## 3. Tự biên dịch từ mã nguồn (CMake)
 
-Chế độ này giữ nguyên 100% file `.utoc` gốc trong thư mục game (không đổi hash trên đĩa):
+Yêu cầu CMake >= 3.20 và MSVC hoặc MinGW-w64 (GCC C++20):
+```powershell
+cmake -B build
+cmake --build build --target val_swapper_gui shadow_utoc_hook --config Release
+```
+Kết quả đầu ra nằm trong `build/val_swapper_gui.exe` và `build/libshadow_utoc_hook.dll`.
 
-1. Biên dịch `shadow_utoc_hook`:
+---
+
+## 4. Cài đặt Kernel Minifilter Driver (`driver/`)
+
+1. Biên dịch `driver/shadow_minifilter.c` thành `shadow_minifilter.sys` bằng **Windows Driver Kit (WDK 10/11)** hoặc **EWDK** (link với `fltMgr.lib`).
+2. Ký driver (chứng chỉ hợp lệ hoặc bật `bcdedit /set testsigning on` trên lab VM).
+3. Cài đặt dịch vụ từ `driver/shadow_minifilter.inf` (quyền Administrator):
    ```powershell
-   cmake -B build
-   cmake --build build --target shadow_utoc_hook --config Release
+   pnputil /add-driver driver\shadow_minifilter.inf /install
    ```
-2. Chạy `val_swap.bat`, chọn `[7]` và trỏ tới `swap_preset.json`.
-   - File đã swap được tạo tại `shadow_paks\<ten_file>.utoc.swapped`.
-   - File `shadow_config.ini` được tự động sinh cùng thư mục.
-3. Đặt `libshadow_utoc_hook.dll` (hoặc `shadow_utoc_hook.dll`) và `shadow_config.ini` cùng thư mục, sau đó nạp DLL vào tiến trình mục tiêu.
+4. Tạo bản shadow `.utoc.swapped` và ghi Registry bằng **`Shadow Mode`** trong `val_swapper_gui.exe` (hoặc mục `[7]` + `[8]` trong `val_swap.bat`).
+5. Nạp và gỡ Minifilter:
+   ```powershell
+   fltmc load ShadowUtocFilter
+   fltmc unload ShadowUtocFilter
+   ```
 
-## Lưu ý kỹ thuật
+---
 
-- Các chế độ sửa `.utoc` trực tiếp (`[2]`, `[3]`, `[4]`) phù hợp cho môi trường nghiên cứu offline không bật kiểm tra chữ ký Pak/IoStore.
-- `shadow_utoc_hook.cpp` chạy ở user-mode (`ntdll.dll` inline hook), giải quyết việc giữ nguyên hash file trên ổ cứng. Trên môi trường live có kernel driver `vgk.sys` (Vanguard) bảo vệ `OpenProcess` và kiểm tra toàn vẹn `ntdll.dll` trong bộ nhớ, user-mode hook sẽ bị driver kernel chặn.
+## 5. Lưu ý kỹ thuật
+
+- Chế độ **Direct Swap** và **User-mode Shadow DLL** (`shadow_utoc_hook.cpp`) dùng cho môi trường nghiên cứu local/offline không bật kiểm tra chữ ký Pak/IoStore và không có kernel anti-cheat.
+- Trên môi trường live có `vgk.sys` (Vanguard), việc bật `testsigning`, dùng driver chưa ký, gắn Minifilter lạ (`ShadowUtocFilter`), hoặc làm lệch chữ ký RSA của bảng TOC trong quá trình mount vẫn có thể bị phát hiện hoặc gây lỗi hỏng file game.
